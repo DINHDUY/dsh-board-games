@@ -1,0 +1,3 @@
+- insert:
+    - id: chess-lite
+      name: '@local/chess-lite'
