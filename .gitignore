@@ -1,0 +1,8 @@
+# Dependencies are installed by DeepSeek Harness and pnpm, never committed.
+node_modules/
+
+# Local state and logs.
+*.log
+pnpm-debug.log*
+npm-debug.log*
+.DS_Store
