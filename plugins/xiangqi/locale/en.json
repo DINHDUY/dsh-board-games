@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Chinese Chess (Xiangqi)",
+    "description": "Play Xiangqi in a main panel: person vs person or vs a built-in computer opponent, with undo and captured-piece tracking, plus a game-log relay that replays any pasted or saved log at adjustable speeds such as one second between moves."
+  }
+}
