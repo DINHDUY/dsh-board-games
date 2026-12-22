@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Chess Lite",
+    "description": "A simplified canvas chess game: play pass-and-play locally or against the Stockfish engine in the browser (adjustable Elo, play as White or Black, live evaluation bar), with legal-move enforcement, check and checkmate detection, a right-side panel listing SAN move history with per-move evaluations plus a realtime Stockfish analysis readout, undo, slide animation, a left-nav entry plus a main panel."
+  }
+}
