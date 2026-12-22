@@ -1,0 +1,43 @@
+{
+  "name": "@local/chess-lite",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "public/**"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "sync:stockfish": "node scripts/sync-stockfish-assets.mjs",
+    "postinstall": "node scripts/sync-stockfish-assets.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-layout",
+        "@deepseek-ai/dsh-client-ui-sidebar"
+      ]
+    }
+  },
+  "devDependencies": {
+    "stockfish": "^19.0.2",
+    "typescript": "^7.1.2"
+  }
+}
