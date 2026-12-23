@@ -99,7 +99,13 @@ header a { color: var(--dsw-alias-brand-primary); font-size: 13px; margin-left: 
   justify-content: center;
   align-items: flex-start;
 }
-#main > * { max-width: 100%; }
+/* Panels are designed to fill their harness container: stretch the panel
+   root instead of shrink-wrapping it, otherwise panels whose content is a
+   wrap-capable flex row (e.g. xiangqi's board + 300px info column) stack. */
+#main > * {
+  flex: 1 1 auto;
+  min-width: 0;
+}
 
 .placeholder { color: var(--muted); }
 
