@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Go",
+    "description": "Browser-only Go (baduk): 9×9, 13×13 and 19×19 boards with full rules — captures, suicide and superko bans, pass, and a dead-stone-marking scoring phase with Chinese area scoring and komi. Play a friend locally or a built-in UCT/MCTS engine at three strengths; capture counts, a move log in Go coordinates, undo, resign, hover ghost stones, keyboard cursor, plus a left-nav entry and main panel."
+  }
+}
