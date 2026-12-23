@@ -1,11 +1,16 @@
 // Go (baduk) — a client panel plugin: a complete Go game as a native Harness
 // Web UI panel. Board sizes 9×9 / 13×13 / 19×19; full rules — captures,
 // suicide ban, positional superko, pass, and a scoring phase where dead
-// groups are marked by clicking before Chinese area scoring with komi 7.5 is
+// groups are marked by tapping before Chinese area scoring with komi 7.5 is
 // confirmed. Two opponent modes: local pass-and-play, or a built-in UCT/MCTS
 // engine (Easy/Normal/Hard) that time-slices its search on the main thread so
 // the panel stays responsive. Everything (rules, engine, scoring, SVG board
 // rendering, input) runs in the browser; there is no host or network side.
+// Responsive layout: the panel auto-detects desktop vs. mobile (coarse
+// pointer, panel width) and switches between a side-panel layout and a
+// stacked touch layout with large controls. Touch input supports tap-to-
+// preview + tap-to-confirm moves, multi-touch pinch zoom, and drag panning;
+// desktop keeps hover + click plus wheel zoom.
 // Left-nav entry (sidebar.panellist, order 113) plus a main panel.
 window.__ModuleLoader__.load({
   id: '@local/go',
@@ -60,6 +65,13 @@ window.__ModuleLoader__.load({
         resultW: 'White wins by {n}',
         resultResignB: 'Black wins — White resigned',
         resultResignW: 'White wins — Black resigned',
+        controlsTouch:
+          'Tap to preview · Tap again to play · Pinch to zoom · Drag to pan',
+        tapAgain: 'Tap {c} again to play',
+        settings: 'Settings',
+        zoomIn: 'Zoom in',
+        zoomOut: 'Zoom out',
+        zoomReset: 'Reset view',
       },
 
       zh: {
@@ -102,6 +114,12 @@ window.__ModuleLoader__.load({
         resultW: '白方胜 {n} 子',
         resultResignB: '黑方胜 — 白方认输',
         resultResignW: '白方胜 — 黑方认输',
+        controlsTouch: '点选预览 · 再点落子 · 双指缩放 · 拖动平移',
+        tapAgain: '再点一次 {c} 落子',
+        settings: '设置',
+        zoomIn: '放大',
+        zoomOut: '缩小',
+        zoomReset: '复位',
       },
     };
 
@@ -164,6 +182,72 @@ window.__ModuleLoader__.load({
 
     function fmt(n) {
       return Number.isInteger(n) ? String(n) : n.toFixed(1);
+    }
+
+    // ------------------------------------------------------------------
+    // Board view transforms (zoom/pan) and pointer mapping. Pure helpers:
+    // the view is {scale, ox, oy} applied to the board content as
+    // `translate(ox, oy) scale(scale)`; all of these are exercised by the
+    // headless tests through the _engine seam.
+    // ------------------------------------------------------------------
+    const MAX_SCALE = 4; // pinch/wheel zoom limit
+
+    function clampScale(s) {
+      return Math.min(MAX_SCALE, Math.max(1, s));
+    }
+
+    // Keep the board inside the viewport: at scale s each pan offset lives
+    // in [size*(1-s), 0]; at scale 1 the view is pinned to the origin.
+    function clampView(vw, size) {
+      const scale = clampScale(vw.scale);
+      const min = size * (1 - scale);
+      return {
+        scale,
+        ox: Math.min(0, Math.max(min, vw.ox)),
+        oy: Math.min(0, Math.max(min, vw.oy)),
+      };
+    }
+
+    function viewTransform(vw) {
+      return `translate(${vw.ox} ${vw.oy}) scale(${vw.scale})`;
+    }
+
+    // Map client (CSS px) coordinates into the SVG viewBox space, honouring
+    // preserveAspectRatio="xMidYMid meet" (the content may be letterboxed
+    // inside a non-square container).
+    function clientToSvg(clientX, clientY, rect, size) {
+      const s = Math.min(rect.width, rect.height) / size;
+      if (!(s > 0)) return null;
+      return {
+        x: (clientX - rect.left - (rect.width - size * s) / 2) / s,
+        y: (clientY - rect.top - (rect.height - size * s) / 2) / s,
+      };
+    }
+
+    // ViewBox coordinates + the current view -> board intersection index,
+    // or -1 when the point maps outside the grid.
+    function svgToIdx(sx, sy, view, N) {
+      const bx = (sx - view.ox) / view.scale;
+      const by = (sy - view.oy) / view.scale;
+      const gx = Math.round((bx - MARGIN) / CELL);
+      const gy = Math.round((by - MARGIN) / CELL);
+      if (gx < 0 || gx >= N || gy < 0 || gy >= N) return -1;
+      return gy * N + gx;
+    }
+
+    // Pinch gesture: change the scale from s0 to `scaleRaw` while keeping
+    // the board point under (mid0x, mid0y) pinned to (mid1x, mid1y), then
+    // clamp into the pannable range. Midpoints are in viewBox coordinates.
+    function pinchView(
+      s0, ox0, oy0, mid0x, mid0y, scaleRaw, mid1x, mid1y, size,
+    ) {
+      const scale = clampScale(scaleRaw);
+      const bx = (mid0x - ox0) / s0;
+      const by = (mid0y - oy0) / s0;
+      return clampView(
+        { scale, ox: mid1x - scale * bx, oy: mid1y - scale * by },
+        size,
+      );
     }
 
     // ------------------------------------------------------------------
@@ -279,6 +363,13 @@ window.__ModuleLoader__.load({
     // Removes enemy groups adjacent to `idx` that would have zero liberties
     // after the stone at `idx`. Mutates `board`. Returns captures count.
     function removeCaptured(board, g, idx) {
+      // Fresh stamp generation: the dedup check below treats "stamped with
+      // the current mark" as "visited in this call", but the mark is shared
+      // with every earlier groupInfo scan (ordering, capture counts, the
+      // previous simulate). Without bumping, an enemy group stamped by the
+      // most recent unrelated scan would be skipped here — missing a
+      // capture and possibly misjudging the move as suicide.
+      g.finder.mark += 1;
       const color = board[idx];
       const opp = 3 - color;
       let captured = 0;
@@ -944,6 +1035,10 @@ window.__ModuleLoader__.load({
       // when none). Adjacent enemy groups are deduplicated through the
       // finder stamps; a group whose only liberty is `idx` dies.
       function captureCountAt(idx, color) {
+        // Fresh stamp generation, same reason as removeCaptured: a stale
+        // mark from an earlier scan must not make the dedup check skip an
+        // enemy group that this call has not visited yet.
+        g.finder.mark += 1;
         const opp = 3 - color;
         let count = 0;
         const nbs = g.nb[idx];
@@ -1108,27 +1203,120 @@ window.__ModuleLoader__.load({
       color: 'var(--dsw-alias-fg-primary)',
       cursor: 'pointer',
       font: 'inherit',
+      touchAction: 'manipulation',
     };
     const btnOff = { ...btnBase, opacity: 0.45, cursor: 'default' };
+
+    // ------------------------------------------------------------------
+    // Device detection. Auto-switches between the desktop (row) layout and
+    // the stacked mobile layout, and between mouse and touch interaction.
+    // Listens for resize / orientation / pointer changes, so rotating a
+    // tablet or dragging a window edge re-layouts the panel live.
+    // ------------------------------------------------------------------
+    function touchCapable() {
+      if (typeof window !== 'undefined' && 'ontouchstart' in window) {
+        return true;
+      }
+      if (typeof navigator === 'undefined') return false;
+      return (navigator.maxTouchPoints || 0) > 0;
+    }
+
+    function readDeviceInfo(el) {
+      if (typeof window === 'undefined') {
+        return {
+          touch: false,
+          coarse: false,
+          panelW: 1280,
+          stacked: false,
+          touchUI: false,
+        };
+      }
+      const touch = touchCapable();
+      const coarse = window.matchMedia
+        ? window.matchMedia('(pointer: coarse)').matches
+        : false;
+      const panelW = (el && el.clientWidth) || window.innerWidth || 1280;
+      // Stacked (mobile) layout on narrow panels, or on coarse-pointer
+      // devices whose panel is not comfortably wide.
+      const stacked = panelW < 700 || (coarse && panelW < 900);
+      return { touch, coarse, panelW, stacked, touchUI: coarse || touch };
+    }
+
+    function useDeviceInfo() {
+      const rootRef = useRef(null);
+      const [info, setInfo] = useState(() => readDeviceInfo(null));
+      useEffect(() => {
+        if (typeof window === 'undefined') return undefined;
+        const update = () => setInfo(readDeviceInfo(rootRef.current));
+        const mqs = [];
+        if (window.matchMedia) {
+          const mq = window.matchMedia('(pointer: coarse)');
+          mqs.push(mq);
+          if (mq.addEventListener) mq.addEventListener('change', update);
+          else if (mq.addListener) mq.addListener(update);
+        }
+        window.addEventListener('resize', update);
+        window.addEventListener('orientationchange', update);
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined' && rootRef.current) {
+          ro = new ResizeObserver(update);
+          ro.observe(rootRef.current);
+        }
+        return () => {
+          for (const mq of mqs) {
+            if (mq.removeEventListener) {
+              mq.removeEventListener('change', update);
+            } else if (mq.removeListener) {
+              mq.removeListener(update);
+            }
+          }
+          window.removeEventListener('resize', update);
+          window.removeEventListener('orientationchange', update);
+          if (ro) ro.disconnect();
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, []);
+      return { ...info, rootRef };
+    }
 
     function GoGame(props) {
       const { t } = props;
       const [v, setV] = useState(0);
       const [hover, setHover] = useState(-1);
+      const [preview, setPreview] = useState(-1);
       const [thinking, setThinking] = useState(false);
       const [resignArm, setResignArm] = useState(false);
+      const [showSettings, setShowSettings] = useState(false);
+      const [showLog, setShowLog] = useState(false);
+      const [, setViewTick] = useState(0);
       const [settings, setSettings] = useState({
         N: 9,
         mode: 'engine',
         strength: 'normal',
         color: BLACK,
       });
+      const dev = useDeviceInfo();
+      const stacked = dev.stacked;
       const gameRef = useRef(null);
       if (gameRef.current === null) gameRef.current = createGame(settings.N);
       const g = gameRef.current;
       const svgRef = useRef(null);
+      const contentRef = useRef(null);
       const logRef = useRef(null);
       const resignTimer = useRef(0);
+      // Live zoom/pan view. Mutated during gestures (with the SVG transform
+      // applied directly to the DOM for 60fps smoothness); viewTick re-
+      // renders at gesture end / on button zooms so React stays in sync.
+      const viewRef = useRef({ scale: 1, ox: 0, oy: 0 });
+      // Multi-touch gesture state: active pointers, current mode, pinch
+      // anchor, pending-tap info, and the timestamp of the last pinch end.
+      const gestRef = useRef({
+        pointers: new Map(),
+        mode: 'idle', // idle | drag | pinch
+        pinch: null,
+        down: null,
+        pinchEndAt: 0,
+      });
 
       const bump = () => setV((x) => x + 1);
       const engineColor = settings.color === BLACK ? WHITE : BLACK;
@@ -1139,8 +1327,10 @@ window.__ModuleLoader__.load({
       const newGameWith = (N) => {
         gameRef.current = createGame(N);
         setHover(-1);
+        setPreview(-1);
         setThinking(false);
         setResignArm(false);
+        viewRef.current = { scale: 1, ox: 0, oy: 0 };
         bump();
       };
       const doNewGame = () => newGameWith(settings.N);
@@ -1149,6 +1339,7 @@ window.__ModuleLoader__.load({
         if (g.history.length === 0) return;
         undoGame(g, settings.color, settings.mode === 'engine');
         setHover(-1);
+        setPreview(-1);
         setResignArm(false);
         bump();
       };
@@ -1185,41 +1376,301 @@ window.__ModuleLoader__.load({
         bump();
       };
 
-      const onPointerDown = (e) => {
-        e.preventDefault();
-        const idx = idxFromEvent(e);
-        if (idx < 0) return;
-        if (g.phase === 'playing') {
-          if (!humanTurn) return;
+      // ----- board interaction: mouse, touch, and multi-touch gestures -----
+      // One finger / mouse button: tap previews a move (touch) or plays it
+      // (mouse); a second tap on the same intersection confirms. Drag pans
+      // while zoomed. Two fingers: pinch to zoom, drag to pan; taps are
+      // ignored briefly after a pinch so lifting fingers never plays a
+      // stone. Mouse wheel over the board zooms around the cursor.
+      const TAP_SLOP = 10; // client px of movement still counted as a tap
+      const TAP_MS = 600; // max press duration still counted as a tap
+      const PINCH_GRACE = 350; // ms after a pinch during which taps are ignored
+
+      const applyView = () => {
+        const el = contentRef.current;
+        if (el) el.setAttribute('transform', viewTransform(viewRef.current));
+      };
+
+      const setView = (next) => {
+        viewRef.current = clampView(next, geom(g.N).size);
+        applyView();
+        setViewTick((x) => x + 1);
+      };
+
+      // Zoom by `factor` around a point given in viewBox coordinates.
+      const zoomAt = (sx, sy, factor) => {
+        const vw = viewRef.current;
+        const scale = clampScale(vw.scale * factor);
+        if (scale === vw.scale) return;
+        const bx = (sx - vw.ox) / vw.scale;
+        const by = (sy - vw.oy) / vw.scale;
+        setView({ scale, ox: sx - scale * bx, oy: sy - scale * by });
+      };
+
+      const resetView = () => {
+        viewRef.current = { scale: 1, ox: 0, oy: 0 };
+        applyView();
+        setViewTick((x) => x + 1);
+      };
+
+      const eventToSvg = (e) => {
+        const el = svgRef.current;
+        if (!el) return null;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return null;
+        return clientToSvg(e.clientX, e.clientY, rect, geom(g.N).size);
+      };
+
+      const eventToIdx = (e) => {
+        const p = eventToSvg(e);
+        if (p === null) return -1;
+        return svgToIdx(p.x, p.y, viewRef.current, g.N);
+      };
+
+      const handleTap = (e) => {
+        const idx = eventToIdx(e);
+        if (g.phase === 'scoring') {
+          // Marking dead stones is reversible, so touch taps act at once.
+          if (idx >= 0 && toggleDeadGroup(g, idx)) bump();
+          return;
+        }
+        if (g.phase !== 'playing' || !humanTurn || idx < 0) return;
+        if (e.pointerType === 'mouse') {
           if (play(g, idx)) {
             setHover(-1);
+            setPreview(-1);
             bump();
           }
-        } else if (g.phase === 'scoring') {
-          if (toggleDeadGroup(g, idx)) bump();
+          return;
+        }
+        // Touch/pen: first tap previews, a second tap on the same point
+        // plays — a mis-tap on a dense board stays recoverable.
+        if (preview === idx) {
+          if (play(g, idx)) {
+            setPreview(-1);
+            bump();
+          }
+        } else {
+          setPreview(
+            g.board[idx] === EMPTY && simulate(g, idx, g.toPlay) !== null
+              ? idx
+              : -1,
+          );
+        }
+      };
+
+      const onPointerDown = (e) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        e.preventDefault();
+        const el = svgRef.current;
+        if (el && el.setPointerCapture) {
+          try {
+            el.setPointerCapture(e.pointerId);
+          } catch {
+            /* capture is best-effort */
+          }
+        }
+        const gest = gestRef.current;
+        gest.pointers.set(e.pointerId, {
+          x: e.clientX,
+          y: e.clientY,
+          t: nowMs(),
+          type: e.pointerType,
+          moved: false,
+        });
+        if (gest.pointers.size === 1) {
+          gest.mode = 'idle';
+          gest.down = {
+            id: e.pointerId,
+            x: e.clientX,
+            y: e.clientY,
+            t: nowMs(),
+            type: e.pointerType,
+          };
+        } else if (gest.pointers.size === 2) {
+          // Second finger down: start a pinch, cancel any pending tap.
+          const pts = [...gest.pointers.values()];
+          const rect = el ? el.getBoundingClientRect() : null;
+          const mid =
+            rect && rect.width > 0
+              ? clientToSvg(
+                  (pts[0].x + pts[1].x) / 2,
+                  (pts[0].y + pts[1].y) / 2,
+                  rect,
+                  geom(g.N).size,
+                )
+              : null;
+          if (mid === null) return;
+          gest.mode = 'pinch';
+          gest.down = null;
+          gest.pinch = {
+            dist0: Math.max(
+              1,
+              Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+            ),
+            scale0: viewRef.current.scale,
+            ox0: viewRef.current.ox,
+            oy0: viewRef.current.oy,
+            mid0x: mid.x,
+            mid0y: mid.y,
+          };
+          setPreview(-1);
         }
       };
 
       const onPointerMove = (e) => {
-        const idx = idxFromEvent(e);
-        g.keyboard = false;
-        setHover((prev) => (prev === idx ? prev : idx));
+        const gest = gestRef.current;
+        const p = gest.pointers.get(e.pointerId);
+        if (!p) {
+          // Plain mouse hover (no button pressed).
+          if (e.pointerType === 'mouse' && gest.mode === 'idle') {
+            g.keyboard = false;
+            const idx = eventToIdx(e);
+            setHover((prev) => (prev === idx ? prev : idx));
+          }
+          return;
+        }
+        const dx = e.clientX - p.x;
+        const dy = e.clientY - p.y;
+        p.x = e.clientX;
+        p.y = e.clientY;
+        if (gest.mode === 'pinch' && gest.pinch) {
+          const pts = [...gest.pointers.values()].slice(0, 2);
+          if (pts.length < 2) return;
+          const dist = Math.max(
+            1,
+            Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+          );
+          const el = svgRef.current;
+          const rect = el ? el.getBoundingClientRect() : null;
+          const mid =
+            rect && rect.width > 0
+              ? clientToSvg(
+                  (pts[0].x + pts[1].x) / 2,
+                  (pts[0].y + pts[1].y) / 2,
+                  rect,
+                  geom(g.N).size,
+                )
+              : null;
+          if (mid !== null) {
+            viewRef.current = pinchView(
+              gest.pinch.scale0,
+              gest.pinch.ox0,
+              gest.pinch.oy0,
+              gest.pinch.mid0x,
+              gest.pinch.mid0y,
+              gest.pinch.scale0 * (dist / gest.pinch.dist0),
+              mid.x,
+              mid.y,
+              geom(g.N).size,
+            );
+            applyView();
+          }
+          return;
+        }
+        if (gest.down && e.pointerId === gest.down.id) {
+          const total = Math.hypot(
+            e.clientX - gest.down.x,
+            e.clientY - gest.down.y,
+          );
+          if (total > TAP_SLOP) p.moved = true;
+          if (p.moved) {
+            if (gest.mode === 'idle') gest.mode = 'drag';
+            if (gest.mode === 'drag' && viewRef.current.scale > 1) {
+              // Pan: convert the client-px delta into viewBox units.
+              const el = svgRef.current;
+              const rect = el ? el.getBoundingClientRect() : null;
+              const s = rect
+                ? Math.min(rect.width, rect.height) / geom(g.N).size
+                : 0;
+              if (s > 0) {
+                viewRef.current = clampView(
+                  {
+                    scale: viewRef.current.scale,
+                    ox: viewRef.current.ox + dx / s,
+                    oy: viewRef.current.oy + dy / s,
+                  },
+                  geom(g.N).size,
+                );
+                applyView();
+              }
+            }
+            if (e.pointerType === 'mouse') setHover(-1);
+          }
+        }
+      };
+
+      const onPointerUp = (e) => {
+        const gest = gestRef.current;
+        const p = gest.pointers.get(e.pointerId);
+        gest.pointers.delete(e.pointerId);
+        const el = svgRef.current;
+        if (el && el.releasePointerCapture) {
+          try {
+            el.releasePointerCapture(e.pointerId);
+          } catch {
+            /* capture is best-effort */
+          }
+        }
+        if (!p) return;
+        if (gest.mode === 'pinch') {
+          if (gest.pointers.size === 1) {
+            // One finger left after a pinch: keep panning with it.
+            const restId = [...gest.pointers.keys()][0];
+            const rest = gest.pointers.get(restId);
+            gest.mode = viewRef.current.scale > 1 ? 'drag' : 'idle';
+            gest.down = {
+              id: restId,
+              x: rest.x,
+              y: rest.y,
+              t: nowMs(),
+              type: rest.type,
+            };
+          } else {
+            gest.mode = 'idle';
+            gest.pinch = null;
+            gest.pinchEndAt = nowMs();
+            viewRef.current = clampView(viewRef.current, geom(g.N).size);
+            applyView();
+            setViewTick((x) => x + 1);
+          }
+          return;
+        }
+        const wasDrag = gest.mode === 'drag' || p.moved;
+        gest.mode = 'idle';
+        gest.down = null;
+        if (wasDrag) return;
+        // A tap: short press, no slop — unless it lands right after a pinch.
+        const now = nowMs();
+        if (now - gest.pinchEndAt < PINCH_GRACE) return;
+        // The press-duration limit guards against long touches on touch
+        // screens; a slow deliberate mouse click still counts.
+        if (e.pointerType !== 'mouse' && now - p.t > TAP_MS) return;
+        handleTap(e);
+      };
+
+      const onPointerCancel = (e) => {
+        const gest = gestRef.current;
+        gest.pointers.delete(e.pointerId);
+        if (gest.pointers.size === 0) {
+          gest.mode = 'idle';
+          gest.down = null;
+          gest.pinch = null;
+        } else if (gest.mode === 'pinch' && gest.pointers.size === 1) {
+          // A finger was cancelled mid-pinch: continue with the remainder.
+          const restId = [...gest.pointers.keys()][0];
+          const rest = gest.pointers.get(restId);
+          gest.mode = viewRef.current.scale > 1 ? 'drag' : 'idle';
+          gest.down = {
+            id: restId,
+            x: rest.x,
+            y: rest.y,
+            t: nowMs(),
+            type: rest.type,
+          };
+        }
       };
       const onPointerLeave = () => setHover(-1);
-
-      function idxFromEvent(e) {
-        const el = svgRef.current;
-        if (!el) return -1;
-        const rect = el.getBoundingClientRect();
-        if (rect.width <= 0 || rect.height <= 0) return -1;
-        const size = geom(g.N).size;
-        const x = ((e.clientX - rect.left) / rect.width) * size;
-        const y = ((e.clientY - rect.top) / rect.height) * size;
-        const gx = Math.round((x - MARGIN) / CELL);
-        const gy = Math.round((y - MARGIN) / CELL);
-        if (gx < 0 || gx >= g.N || gy < 0 || gy >= g.N) return -1;
-        return gy * g.N + gx;
-      }
 
       const moveCursor = (dx, dy) => {
         g.keyboard = true;
@@ -1284,7 +1735,10 @@ window.__ModuleLoader__.load({
             if (g.phase === 'playing') {
               if (humanTurn) {
                 const idx = g.cursor.y * g.N + g.cursor.x;
-                if (play(g, idx)) bump();
+                if (play(g, idx)) {
+                  setPreview(-1);
+                  bump();
+                }
               }
             } else if (g.phase === 'scoring') confirmScoring();
             else doNewGame();
@@ -1306,6 +1760,30 @@ window.__ModuleLoader__.load({
       }, [v]);
 
       useEffect(() => () => clearTimeout(resignTimer.current), []);
+
+      // A pending tap-preview never survives a turn or phase change.
+      useEffect(() => {
+        if (g.phase !== 'playing' || !humanTurn) setPreview(-1);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [v, g.phase, humanTurn]);
+
+      // Mouse wheel over the board zooms around the cursor (desktop).
+      // Native listener so preventDefault works (React wheel is passive).
+      useEffect(() => {
+        const el = svgRef.current;
+        if (!el) return undefined;
+        const onWheel = (e) => {
+          e.preventDefault();
+          const rect = el.getBoundingClientRect();
+          if (rect.width <= 0 || rect.height <= 0) return;
+          const p = clientToSvg(e.clientX, e.clientY, rect, geom(g.N).size);
+          if (p === null) return;
+          zoomAt(p.x, p.y, e.deltaY < 0 ? 1.18 : 1 / 1.18);
+        };
+        el.addEventListener('wheel', onWheel, { passive: false });
+        return () => el.removeEventListener('wheel', onWheel);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, [v]);
 
       // ----- derived render data -----
       const N = g.N;
@@ -1345,6 +1823,13 @@ window.__ModuleLoader__.load({
         }
         return `${tk('black')} \u25CF ${g.captures[0]} \u00B7 ${tk('white')} \u25CB ${g.captures[1]} \u00B7 ${tk('komi')}`;
       };
+
+      // While a touch preview is pending, the status bar turns into the
+      // confirm prompt ("Tap D4 again to play").
+      const previewHint =
+        preview >= 0 && g.phase === 'playing' && humanTurn
+          ? tk('tapAgain').replace('{c}', coordOf(N, preview))
+          : null;
 
       // ----- SVG board -----
       const gridEls = [];
@@ -1515,6 +2000,37 @@ window.__ModuleLoader__.load({
         });
       }
 
+      // Touch preview: a translucent stone plus a dashed confirm ring.
+      let previewEl = null;
+      if (
+        preview >= 0 &&
+        g.phase === 'playing' &&
+        humanTurn &&
+        g.board[preview] === EMPTY
+      ) {
+        const pcx = px(preview % N);
+        const pcy = px((preview / N) | 0);
+        previewEl = h('g', { key: 'preview', pointerEvents: 'none' }, [
+          h('circle', {
+            key: 'st',
+            cx: pcx,
+            cy: pcy,
+            r: CELL * 0.46,
+            fill: g.toPlay === BLACK ? 'rgba(13, 13, 18, 0.45)' : 'rgba(250, 248, 240, 0.55)',
+          }),
+          h('circle', {
+            key: 'ring',
+            cx: pcx,
+            cy: pcy,
+            r: CELL * 0.62,
+            fill: 'none',
+            stroke: 'rgba(90, 150, 235, 0.95)',
+            strokeWidth: 2,
+            strokeDasharray: '4 3',
+          }),
+        ]);
+      }
+
       let cursorEl = null;
       if (g.keyboard && g.phase === 'playing') {
         cursorEl = h('circle', {
@@ -1540,12 +2056,15 @@ window.__ModuleLoader__.load({
           'aria-label': tk('title'),
           onPointerDown,
           onPointerMove,
+          onPointerUp,
+          onPointerCancel,
           onPointerLeave,
           style: {
             display: 'block',
             width: '100%',
             height: '100%',
             touchAction: 'none',
+            userSelect: 'none',
             cursor:
               humanTurn || g.phase === 'scoring' ? 'pointer' : 'default',
           },
@@ -1584,37 +2103,47 @@ window.__ModuleLoader__.load({
               h('stop', { key: 'b', offset: '100%', stopColor: '#d6d2c6' }),
             ]),
           ]),
-          h('rect', {
-            key: 'woodBg',
-            x: 1,
-            y: 1,
-            width: size - 2,
-            height: size - 2,
-            rx: 8,
-            fill: 'url(#goWood)',
-            stroke: 'rgba(90, 60, 25, 0.55)',
-            strokeWidth: 2,
-          }),
-          ...gridEls,
-          ...starEls,
-          ...labelEls,
-          ...territoryEls,
-          ...stoneEls,
-          markerEl,
-          ghostEl,
-          cursorEl,
+          h('g', {
+            key: 'content',
+            ref: contentRef,
+            transform: viewTransform(viewRef.current),
+          }, [
+            h('rect', {
+              key: 'woodBg',
+              x: 1,
+              y: 1,
+              width: size - 2,
+              height: size - 2,
+              rx: 8,
+              fill: 'url(#goWood)',
+              stroke: 'rgba(90, 60, 25, 0.55)',
+              strokeWidth: 2,
+            }),
+            ...gridEls,
+            ...starEls,
+            ...labelEls,
+            ...territoryEls,
+            ...stoneEls,
+            markerEl,
+            ghostEl,
+            previewEl,
+            cursorEl,
+          ]),
         ],
       );
 
       // ----- side panel -----
-      const segRow = (labelText, options, value, onPick, optLabel) =>
+      const segRow = (labelText, options, value, onPick, optLabel, big) =>
         h('div', {
           key: labelText,
-          style: { display: 'flex', flexDirection: 'column', gap: 4 },
+          style: { display: 'flex', flexDirection: 'column', gap: big ? 6 : 4 },
         }, [
           h('span', {
             key: 'l',
-            style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
+            style: {
+              fontSize: big ? 12 : 11,
+              color: 'var(--dsw-alias-label-secondary)',
+            },
           }, labelText),
           h('div', { key: 'r', style: { display: 'flex', gap: 4 } },
             options.map((opt) =>
@@ -1624,11 +2153,12 @@ window.__ModuleLoader__.load({
                 onClick: () => onPick(opt),
                 style: {
                   flex: 1,
-                  padding: '5px 0',
-                  fontSize: 12,
+                  padding: big ? '9px 0' : '5px 0',
+                  fontSize: big ? 13 : 12,
                   borderRadius: 6,
                   cursor: 'pointer',
                   font: 'inherit',
+                  touchAction: 'manipulation',
                   border: `1px solid ${value === opt ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'}`,
                   background:
                     value === opt
@@ -1664,6 +2194,151 @@ window.__ModuleLoader__.load({
         setSettings((s) => ({ ...s, color: c }));
         newGameWith(settings.N);
       };
+
+      // ----- controls shared between the desktop and stacked layouts -----
+      const settingsRows = [
+        segRow(
+          tk('board'),
+          SIZES.map(String),
+          String(settings.N),
+          (val) => changeSize(Number(val)),
+          (val) => `${val}\u00D7${val}`,
+          dev.touchUI,
+        ),
+        segRow(
+          tk('opponent'),
+          ['local', 'engine'],
+          settings.mode,
+          changeMode,
+          (val) => (val === 'local' ? tk('local') : tk('engine')),
+          dev.touchUI,
+        ),
+        settings.mode === 'engine'
+          ? segRow(
+              tk('strength'),
+              ['easy', 'normal', 'hard'],
+              settings.strength,
+              changeStrength,
+              (val) => tk(val),
+              dev.touchUI,
+            )
+          : null,
+        segRow(
+          tk('playAs'),
+          ['black', 'white'],
+          settings.color === BLACK ? 'black' : 'white',
+          changeColor,
+          (val) => tk(val),
+          dev.touchUI,
+        ),
+      ].filter(Boolean);
+
+      const actionBtn = (key, label, onClick, disabled) =>
+        h('button', {
+          key,
+          type: 'button',
+          onClick,
+          disabled,
+          style: disabled
+            ? btnOff
+            : { ...btnBase, padding: dev.touchUI ? '10px 0' : btnBase.padding },
+        }, label);
+
+      const actionBtns = [
+        actionBtn('undo', tk('undo'), doUndo, g.history.length === 0),
+        actionBtn('pass', tk('pass'), doPass, !humanTurn || thinking),
+        actionBtn(
+          'resign',
+          resignArm ? tk('resignQ') : tk('resign'),
+          doResign,
+          g.phase !== 'playing',
+        ),
+        actionBtn('new', tk('newGame'), doNewGame, false),
+      ];
+
+      const toggleRow = (key, label, open, onToggle) =>
+        h('button', {
+          key,
+          type: 'button',
+          onClick: onToggle,
+          style: {
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            width: '100%',
+            padding: '11px 12px',
+            background: 'transparent',
+            border: 'none',
+            borderTop: '1px solid var(--dsw-alias-border-l1)',
+            color: 'var(--dsw-alias-label-secondary)',
+            fontSize: 11.5,
+            fontWeight: 700,
+            textTransform: 'uppercase',
+            letterSpacing: 0.4,
+            cursor: 'pointer',
+            font: 'inherit',
+            touchAction: 'manipulation',
+          },
+        }, [
+          h('span', { key: 'l' }, label),
+          h('span', { key: 'c' }, open ? '\u25BE' : '\u25B8'),
+        ]);
+
+      const zoomBtn = (glyph, label, onClick) =>
+        h('button', {
+          key: glyph,
+          type: 'button',
+          onClick,
+          'aria-label': label,
+          title: label,
+          style: {
+            width: 34,
+            height: 34,
+            borderRadius: 8,
+            border: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-2)',
+            color: 'var(--dsw-alias-fg-primary)',
+            fontSize: 16,
+            lineHeight: '32px',
+            padding: 0,
+            cursor: 'pointer',
+            font: 'inherit',
+            touchAction: 'manipulation',
+          },
+        }, glyph);
+
+      // Zoom controls overlay the board on touch devices, or whenever the
+      // view is zoomed/panned (desktop wheel zoom gets a reset button).
+      const zoomCtrls =
+        dev.touchUI ||
+        viewRef.current.scale !== 1 ||
+        viewRef.current.ox !== 0 ||
+        viewRef.current.oy !== 0
+          ? h('div', {
+              key: 'zoomCtrls',
+              style: {
+                position: 'absolute',
+                right: 6,
+                bottom: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 4,
+                zIndex: 2,
+              },
+            }, [
+              zoomBtn('+', tk('zoomIn'), () => zoomAt(size / 2, size / 2, 1.4)),
+              zoomBtn(
+                '\u2212',
+                tk('zoomOut'),
+                () => zoomAt(size / 2, size / 2, 1 / 1.4),
+              ),
+              viewRef.current.scale !== 1 ||
+              viewRef.current.ox !== 0 ||
+              viewRef.current.oy !== 0
+                ? zoomBtn('\u2316', tk('zoomReset'), resetView)
+                : null,
+            ].filter(Boolean))
+          : null;
 
       const logRows = g.log.map((entry, i) => {
         const num = ((i / 2) | 0) + 1;
@@ -1707,7 +2382,23 @@ window.__ModuleLoader__.load({
         ]);
       });
 
+      const logEl = h(
+        'div',
+        {
+          key: 'log',
+          ref: logRef,
+          style: {
+            flex: 1,
+            overflowY: 'auto',
+            padding: '0 12px 12px',
+            fontSize: 12.5,
+          },
+        },
+        logRows,
+      );
+
       return h('div', {
+        ref: dev.rootRef,
         style: {
           display: 'flex',
           flexDirection: 'column',
@@ -1724,41 +2415,57 @@ window.__ModuleLoader__.load({
             alignItems: 'center',
             justifyContent: 'space-between',
             gap: 12,
-            padding: '10px 14px',
+            padding: stacked ? '8px 12px' : '10px 14px',
             borderBottom: '1px solid var(--dsw-alias-border-l1)',
           },
         }, [
           h('span', {
             key: 'label',
             style: {
-              fontSize: 15,
+              fontSize: stacked ? 14 : 15,
               fontWeight: 700,
               color: 'var(--dsw-alias-fg-primary)',
             },
           }, tk('panel.label')),
-          h('span', {
-            key: 'controls',
-            style: {
-              fontSize: 12,
-              color: 'var(--dsw-alias-label-secondary)',
-              whiteSpace: 'nowrap',
-              overflow: 'hidden',
-              textOverflow: 'ellipsis',
-            },
-          }, tk('controls')),
+          stacked
+            ? null
+            : h('span', {
+                key: 'controls',
+                style: {
+                  fontSize: 12,
+                  color: 'var(--dsw-alias-label-secondary)',
+                  whiteSpace: 'nowrap',
+                  overflow: 'hidden',
+                  textOverflow: 'ellipsis',
+                },
+              }, tk(dev.touchUI ? 'controlsTouch' : 'controls')),
         ]),
         h('div', {
           key: 'body',
-          style: { flex: 1, display: 'flex', minHeight: 0 },
+          style: {
+            flex: 1,
+            display: 'flex',
+            flexDirection: stacked ? 'column' : 'row',
+            minHeight: 0,
+            overflowY: stacked ? 'auto' : 'hidden',
+          },
         }, [
           h('div', {
             key: 'boardCol',
-            style: {
-              flex: 1,
-              minWidth: 0,
-              display: 'flex',
-              flexDirection: 'column',
-            },
+            style: stacked
+              ? {
+                  flex: '1 1 auto',
+                  minWidth: 0,
+                  minHeight: 280,
+                  display: 'flex',
+                  flexDirection: 'column',
+                }
+              : {
+                  flex: 1,
+                  minWidth: 0,
+                  display: 'flex',
+                  flexDirection: 'column',
+                },
           }, [
             h('div', {
               key: 'status',
@@ -1805,7 +2512,7 @@ window.__ModuleLoader__.load({
                     textOverflow: 'ellipsis',
                     whiteSpace: 'nowrap',
                   },
-                }, statusText()),
+                }, previewHint || statusText()),
               ]),
               h('span', {
                 key: 'r',
@@ -1824,7 +2531,7 @@ window.__ModuleLoader__.load({
                 justifyContent: 'center',
                 minHeight: 0,
                 minWidth: 0,
-                padding: 10,
+                padding: stacked ? 6 : 10,
                 position: 'relative',
               },
             }, [
@@ -1838,6 +2545,7 @@ window.__ModuleLoader__.load({
                 },
               }, [
                 boardSvg,
+                zoomCtrls,
                 g.phase === 'over'
                   ? h('div', {
                       key: 'overlay',
@@ -1906,115 +2614,118 @@ window.__ModuleLoader__.load({
                   : null,
               ]),
             ]),
+            stacked && dev.touchUI
+              ? h('div', {
+                  key: 'hint',
+                  style: {
+                    padding: '0 10px 6px',
+                    fontSize: 10.5,
+                    color: 'var(--dsw-alias-label-secondary)',
+                    textAlign: 'center',
+                  },
+                }, tk('controlsTouch'))
+              : null,
           ]),
-          h('div', {
-            key: 'side',
-            style: {
-              width: 236,
-              flexShrink: 0,
-              borderLeft: '1px solid var(--dsw-alias-border-l1)',
-              display: 'flex',
-              flexDirection: 'column',
-              minHeight: 0,
-            },
-          }, [
-            h('div', {
-              key: 'settings',
-              style: {
-                padding: 12,
-                borderBottom: '1px solid var(--dsw-alias-border-l1)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 10,
-              },
-            }, [
-              segRow(
-                tk('board'),
-                SIZES.map(String),
-                String(settings.N),
-                (val) => changeSize(Number(val)),
-                (val) => `${val}\u00D7${val}`,
-              ),
-              segRow(tk('opponent'), ['local', 'engine'], settings.mode, changeMode, (val) =>
-                val === 'local' ? tk('local') : tk('engine'),
-              ),
-              settings.mode === 'engine'
-                ? segRow(
-                    tk('strength'),
-                    ['easy', 'normal', 'hard'],
-                    settings.strength,
-                    changeStrength,
-                    (val) => tk(val),
-                  )
-                : null,
-              segRow(
-                tk('playAs'),
-                ['black', 'white'],
-                settings.color === BLACK ? 'black' : 'white',
-                changeColor,
-                (val) => tk(val),
-              ),
-            ].filter(Boolean)),
-            h('div', {
-              key: 'actions',
-              style: {
-                padding: 12,
-                borderBottom: '1px solid var(--dsw-alias-border-l1)',
-                display: 'grid',
-                gridTemplateColumns: '1fr 1fr',
-                gap: 8,
-              },
-            }, [
-              h('button', {
-                key: 'undo',
-                type: 'button',
-                onClick: doUndo,
-                disabled: g.history.length === 0,
-                style: g.history.length === 0 ? btnOff : btnBase,
-              }, tk('undo')),
-              h('button', {
-                key: 'pass',
-                type: 'button',
-                onClick: doPass,
-                disabled: !humanTurn || thinking,
-                style: !humanTurn || thinking ? btnOff : btnBase,
-              }, tk('pass')),
-              h('button', {
-                key: 'resign',
-                type: 'button',
-                onClick: doResign,
-                disabled: g.phase !== 'playing',
-                style: g.phase !== 'playing' ? btnOff : btnBase,
-              }, resignArm ? tk('resignQ') : tk('resign')),
-              h('button', {
-                key: 'new',
-                type: 'button',
-                onClick: doNewGame,
-                style: btnBase,
-              }, tk('newGame')),
-            ]),
-            h('div', {
-              key: 'logHead',
-              style: {
-                padding: '8px 12px 4px',
-                fontSize: 11.5,
-                fontWeight: 700,
-                color: 'var(--dsw-alias-label-secondary)',
-                textTransform: 'uppercase',
-                letterSpacing: 0.4,
-              },
-            }, tk('moves')),
-            h('div', {
-              key: 'log',
-              ref: logRef,
-              style: {
-                flex: 1,
-                overflowY: 'auto',
-                padding: '0 12px 12px',
-                fontSize: 12.5,
-              },
-            }, logRows),
-          ]),
+          stacked
+            ? h('div', {
+                key: 'controls',
+                style: {
+                  flexShrink: 0,
+                  borderTop: '1px solid var(--dsw-alias-border-l1)',
+                },
+              }, [
+                h('div', {
+                  key: 'actions',
+                  style: {
+                    display: 'grid',
+                    gridTemplateColumns:
+                      dev.panelW < 380
+                        ? '1fr 1fr'
+                        : 'repeat(4, minmax(0, 1fr))',
+                    gap: 6,
+                    padding: 8,
+                  },
+                }, actionBtns),
+                toggleRow(
+                  'settingsToggle',
+                  tk('settings'),
+                  showSettings,
+                  () => setShowSettings((s) => !s),
+                ),
+                showSettings
+                  ? h('div', {
+                      key: 'settingsBody',
+                      style: {
+                        padding: '10px 12px 14px',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 12,
+                      },
+                    }, settingsRows)
+                  : null,
+                toggleRow(
+                  'logToggle',
+                  tk('moves'),
+                  showLog,
+                  () => setShowLog((s) => !s),
+                ),
+                showLog
+                  ? h('div', {
+                      key: 'logBody',
+                      ref: logRef,
+                      style: {
+                        maxHeight: 180,
+                        overflowY: 'auto',
+                        padding: '4px 12px 10px',
+                        fontSize: 12.5,
+                      },
+                    }, logRows)
+                  : null,
+              ].filter(Boolean))
+            : h('div', {
+                key: 'side',
+                style: {
+                  width: 236,
+                  flexShrink: 0,
+                  borderLeft: '1px solid var(--dsw-alias-border-l1)',
+                  display: 'flex',
+                  flexDirection: 'column',
+                  minHeight: 0,
+                },
+              }, [
+                h('div', {
+                  key: 'settings',
+                  style: {
+                    padding: 12,
+                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 10,
+                  },
+                }, settingsRows),
+                h('div', {
+                  key: 'actions',
+                  style: {
+                    padding: 12,
+                    borderBottom: '1px solid var(--dsw-alias-border-l1)',
+                    display: 'grid',
+                    gridTemplateColumns: '1fr 1fr',
+                    gap: 8,
+                  },
+                }, actionBtns),
+                h('div', {
+                  key: 'logHead',
+                  style: {
+                    padding: '8px 12px 4px',
+                    fontSize: 11.5,
+                    fontWeight: 700,
+                    color: 'var(--dsw-alias-label-secondary)',
+                    textTransform: 'uppercase',
+                    letterSpacing: 0.4,
+                  },
+                }, tk('moves')),
+                logEl,
+              ]),
         ]),
       ]);
     }
@@ -2079,6 +2790,17 @@ window.__ModuleLoader__.load({
         createSearch,
         coordOf,
         starPoints,
+        // Geometry / view-transform helpers (mobile layout + gestures).
+        MARGIN,
+        CELL,
+        geom,
+        MAX_SCALE,
+        clampScale,
+        clampView,
+        viewTransform,
+        clientToSvg,
+        svgToIdx,
+        pinchView,
       },
     };
   },
