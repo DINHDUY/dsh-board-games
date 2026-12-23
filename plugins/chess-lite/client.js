@@ -6,7 +6,13 @@
 // surface; the host side of this bundle serves the engine's static .js/.wasm
 // assets. A right-side panel lists every played move in SAN with optional
 // per-move evaluations and, when the Analyze toggle is on, shows the
-// dedicated second Stockfish instance's realtime evaluation and best line. Left-nav entry (sidebar.panellist, order 76) plus a main panel.
+// dedicated second Stockfish instance's realtime evaluation and best line.
+// Responsive layout: the panel auto-detects desktop vs. mobile (coarse
+// pointer, panel width) and switches between a side-panel layout and a
+// stacked touch layout with large controls. Touch input keeps the tap-piece
+// / tap-destination model and adds multi-touch pinch zoom plus drag panning;
+// desktop keeps click-to-play plus wheel zoom.
+// Left-nav entry (sidebar.panellist, order 76) plus a main panel.
 window.__ModuleLoader__.load({
   id: '@local/chess-lite',
   factory(require) {
@@ -54,6 +60,12 @@ window.__ModuleLoader__.load({
         moveHistory: 'Moves',
         bestLine: 'Best line',
         analysisUnavailable: 'Analysis unavailable',
+        controlsTouch:
+          'Tap a piece, tap its destination · Pinch to zoom · Drag to pan',
+        settings: 'Settings',
+        zoomIn: 'Zoom in',
+        zoomOut: 'Zoom out',
+        zoomReset: 'Reset view',
       },
 
       zh: {
@@ -90,6 +102,11 @@ window.__ModuleLoader__.load({
         moveHistory: '着法',
         bestLine: '最佳着法',
         analysisUnavailable: '分析不可用',
+        controlsTouch: '点选棋子，再点目标格 · 双指缩放 · 拖动平移',
+        settings: '设置',
+        zoomIn: '放大',
+        zoomOut: '缩小',
+        zoomReset: '复位',
       },
     };
 
@@ -122,6 +139,166 @@ window.__ModuleLoader__.load({
     const START_COUNT = { p: 8, n: 2, b: 2, r: 2, q: 1, k: 1 };
 
     const FILES = 'abcdefgh';
+
+    function nowMs() {
+      return typeof performance !== 'undefined' && performance.now
+        ? performance.now()
+        : Date.now();
+    }
+
+    // ------------------------------------------------------------------
+    // Board view transforms (zoom/pan) and pointer mapping. The canvas
+    // draws the board content (W x H board units) under a view
+    // {scale, ox, oy} applied as `translate(ox, oy) scale(scale)` on top
+    // of the DPR/fit base transform; all of these are pure helpers
+    // exercised by the headless tests through the _internals seam.
+    // ------------------------------------------------------------------
+    const MAX_SCALE = 4; // pinch/wheel zoom limit
+
+    function clampScale(s) {
+      return Math.min(MAX_SCALE, Math.max(1, s));
+    }
+
+    // Keep the board inside the viewport: at scale s each pan offset lives
+    // in [size*(1-s), 0] on its own axis (the content is W wide but H
+    // tall); at scale 1 the view is pinned to the origin.
+    function clampView(vw, w, h) {
+      const scale = clampScale(vw.scale);
+      return {
+        scale,
+        ox: Math.min(0, Math.max(w * (1 - scale), vw.ox)),
+        oy: Math.min(0, Math.max(h * (1 - scale), vw.oy)),
+      };
+    }
+
+    // The parameters the draw routine applies on top of its base transform.
+    function viewTransform(vw) {
+      return { tx: vw.ox, ty: vw.oy, scale: vw.scale };
+    }
+
+    // Map client (CSS px) coordinates into board units (W x H), honouring
+    // the letterbox: the canvas element is sized to the content aspect,
+    // but stay robust for any container rect.
+    function clientToBoard(clientX, clientY, rect) {
+      const s = Math.min(rect.width / W, rect.height / H);
+      if (!(s > 0)) return null;
+      return {
+        x: (clientX - rect.left - (rect.width - W * s) / 2) / s,
+        y: (clientY - rect.top - (rect.height - H * s) / 2) / s,
+      };
+    }
+
+    // The inverse of the view transform: board-unit coordinates + the
+    // current view -> content coordinates (pre-translate/scale).
+    function viewToContent(p, view) {
+      return {
+        x: (p.x - view.ox) / view.scale,
+        y: (p.y - view.oy) / view.scale,
+      };
+    }
+
+    // Content coordinates -> board cell {x, y}, or null outside the board.
+    function cellAt(bx, by) {
+      const x = Math.floor(bx / CELL);
+      const y = Math.floor((by - HUD_H) / CELL);
+      if (x < 0 || x >= N || y < 0 || y >= N) return null;
+      return { x, y };
+    }
+
+    // Pinch gesture: change the scale from s0 to `scaleRaw` while keeping
+    // the content point under (mid0x, mid0y) pinned to (mid1x, mid1y),
+    // then clamp into the pannable range. Midpoints are in board units.
+    function pinchView(
+      s0, ox0, oy0, mid0x, mid0y, scaleRaw, mid1x, mid1y, w, h,
+    ) {
+      const scale = clampScale(scaleRaw);
+      const bx = (mid0x - ox0) / s0;
+      const by = (mid0y - oy0) / s0;
+      return clampView(
+        { scale, ox: mid1x - scale * bx, oy: mid1y - scale * by },
+        w,
+        h,
+      );
+    }
+
+    // Tap/drag discrimination: client px of movement still counted as a
+    // tap, max press duration for non-mouse pointers, and the window
+    // after a pinch during which taps are swallowed.
+    const TAP_SLOP = 10;
+    const TAP_MS = 600;
+    const PINCH_GRACE = 350;
+
+    // ------------------------------------------------------------------
+    // Device detection. Auto-switches between the desktop (row/side)
+    // layout and the stacked mobile layout, and between mouse and touch
+    // interaction. Listens for resize / orientation / pointer changes,
+    // so rotating a tablet or dragging a window edge re-layouts live.
+    // ------------------------------------------------------------------
+    function touchCapable() {
+      if (typeof window !== 'undefined' && 'ontouchstart' in window) {
+        return true;
+      }
+      if (typeof navigator === 'undefined') return false;
+      return (navigator.maxTouchPoints || 0) > 0;
+    }
+
+    function readDeviceInfo(el) {
+      if (typeof window === 'undefined') {
+        return {
+          touch: false,
+          coarse: false,
+          panelW: 1280,
+          stacked: false,
+          touchUI: false,
+        };
+      }
+      const touch = touchCapable();
+      const coarse = window.matchMedia
+        ? window.matchMedia('(pointer: coarse)').matches
+        : false;
+      const panelW = (el && el.clientWidth) || window.innerWidth || 1280;
+      // Stacked (mobile) layout on narrow panels, or on coarse-pointer
+      // devices whose panel is not comfortably wide.
+      const stacked = panelW < 700 || (coarse && panelW < 900);
+      return { touch, coarse, panelW, stacked, touchUI: coarse || touch };
+    }
+
+    function useDeviceInfo() {
+      const rootRef = useRef(null);
+      const [info, setInfo] = useState(() => readDeviceInfo(null));
+      useEffect(() => {
+        if (typeof window === 'undefined') return undefined;
+        const update = () => setInfo(readDeviceInfo(rootRef.current));
+        const mqs = [];
+        if (window.matchMedia) {
+          const mq = window.matchMedia('(pointer: coarse)');
+          mqs.push(mq);
+          if (mq.addEventListener) mq.addEventListener('change', update);
+          else if (mq.addListener) mq.addListener(update);
+        }
+        window.addEventListener('resize', update);
+        window.addEventListener('orientationchange', update);
+        let ro = null;
+        if (typeof ResizeObserver !== 'undefined' && rootRef.current) {
+          ro = new ResizeObserver(update);
+          ro.observe(rootRef.current);
+        }
+        return () => {
+          for (const mq of mqs) {
+            if (mq.removeEventListener) {
+              mq.removeEventListener('change', update);
+            } else if (mq.removeListener) {
+              mq.removeListener(update);
+            }
+          }
+          window.removeEventListener('resize', update);
+          window.removeEventListener('orientationchange', update);
+          if (ro) ro.disconnect();
+        };
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+      }, []);
+      return { ...info, rootRef };
+    }
 
     // ------------------------------------------------------------------
     // Chess rules engine. Uppercase = white, lowercase = black.
@@ -1204,10 +1381,18 @@ class StockfishLiteEngine {
           ctx.fillRect(g.lastMove.rook.tx * CELL, HUD_H + g.lastMove.rook.ty * CELL, CELL, CELL);
         }
       }
-      // Selected piece glow.
+      // Selected piece glow + outline (kept bold so it reads on touch).
       if (g.sel) {
-        ctx.fillStyle = 'rgba(90, 200, 250, 0.22)';
+        ctx.fillStyle = 'rgba(90, 200, 250, 0.28)';
         ctx.fillRect(g.sel.x * CELL, HUD_H + g.sel.y * CELL, CELL, CELL);
+        ctx.strokeStyle = 'rgba(90, 200, 250, 0.9)';
+        ctx.lineWidth = 2;
+        ctx.strokeRect(
+          g.sel.x * CELL + 1,
+          HUD_H + g.sel.y * CELL + 1,
+          CELL - 2,
+          CELL - 2,
+        );
       }
       // Check indicator: flashing red border on the king's square.
       if (g.state === 'playing') {
@@ -1407,7 +1592,7 @@ class StockfishLiteEngine {
         ctx.fillText(tk('title'), W / 2, HUD_H + 150);
         ctx.fillStyle = '#9fb3d1';
         ctx.font = '11px "Segoe UI", system-ui, sans-serif';
-        ctx.fillText(tk('controls'), W / 2, HUD_H + 195);
+        ctx.fillText(tk(g.touchUI ? 'controlsTouch' : 'controls'), W / 2, HUD_H + 195);
         if (blinkOn(g)) {
           ctx.fillStyle = '#ffd23e';
           ctx.font = 'bold 13px "Segoe UI", system-ui, sans-serif';
@@ -1439,9 +1624,16 @@ class StockfishLiteEngine {
       }
     }
 
-    function draw(ctx, g) {
+    // Draw one frame. `view` ({scale, ox, oy}) is applied to the board
+    // content (HUD included) as translate+scale on top of the caller's
+    // base transform; the untransformed background fill avoids seams at
+    // the viewport edges while zoomed/panned.
+    function draw(ctx, g, view) {
       ctx.fillStyle = '#0d1322';
       ctx.fillRect(0, 0, W, H);
+      ctx.save();
+      ctx.translate(view.ox, view.oy);
+      ctx.scale(view.scale, view.scale);
       drawBoardCells(ctx, g);
       drawPieces(ctx, g);
       drawLabels(ctx);
@@ -1450,6 +1642,7 @@ class StockfishLiteEngine {
       ctx.strokeRect(1, HUD_H + 1, W - 2, H - HUD_H - 2);
       drawHUD(ctx, g);
       if (g.state !== 'playing') drawOverlay(ctx, g);
+      ctx.restore();
     }
 
     // ------------------------------------------------------------------
@@ -1500,18 +1693,19 @@ class StockfishLiteEngine {
     // ------------------------------------------------------------------
     // Panel component: header bar + controls row + letterboxed canvas.
     // ------------------------------------------------------------------
-    function controlButtonStyle(active) {
+    function controlButtonStyle(active, touch) {
       return {
         appearance: 'none',
         border: `1px solid ${active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'}`,
         background: active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-layer-2)',
         color: active ? '#ffffff' : 'var(--dsw-alias-label-primary)',
         borderRadius: 6,
-        padding: '4px 10px',
-        fontSize: 12,
+        padding: touch ? '9px 12px' : '4px 10px',
+        fontSize: touch ? 13 : 12,
         fontWeight: active ? 600 : 400,
         lineHeight: 1.4,
         cursor: 'pointer',
+        touchAction: 'manipulation',
       };
     }
 
@@ -1536,6 +1730,46 @@ class StockfishLiteEngine {
       const [movesVersion, setMovesVersion] = useState(0); // re-render trigger for the move strip
       const analyzeRef = useRef(false); // mirror of `analyze` for engine closures
       const movesScrollRef = useRef(null);
+      const dev = useDeviceInfo();
+      const stacked = dev.stacked;
+      // Collapsible sections of the stacked (mobile) layout.
+      const [showSettings, setShowSettings] = useState(false);
+      const [showMoves, setShowMoves] = useState(false);
+      // Live zoom/pan view, in board units. Mutated during gestures — the
+      // always-running rAF loop picks the changes up on the next frame —
+      // so no React state changes mid-gesture; viewTick re-renders at
+      // gesture end / on button zooms so the overlay controls stay in sync.
+      const [, setViewTick] = useState(0);
+      const viewRef = useRef({ scale: 1, ox: 0, oy: 0 });
+      // Multi-touch gesture state: active pointers, current mode, pinch
+      // anchor, pending-tap info, and the timestamp of the last pinch end.
+      const gestRef = useRef({
+        pointers: new Map(),
+        mode: 'idle', // idle | drag | pinch
+        pinch: null,
+        down: null,
+        pinchEndAt: 0,
+      });
+
+      const setView = (next) => {
+        viewRef.current = clampView(next, W, H);
+        setViewTick((x) => x + 1);
+      };
+
+      // Zoom by `factor` around a point given in board-unit coordinates.
+      const zoomAt = (sx, sy, factor) => {
+        const vw = viewRef.current;
+        const scale = clampScale(vw.scale * factor);
+        if (scale === vw.scale) return;
+        const bx = (sx - vw.ox) / vw.scale;
+        const by = (sy - vw.oy) / vw.scale;
+        setView({ scale, ox: sx - scale * bx, oy: sy - scale * by });
+      };
+
+      const resetView = () => {
+        viewRef.current = { scale: 1, ox: 0, oy: 0 };
+        setViewTick((x) => x + 1);
+      };
 
       useEffect(() => {
         const canvas = canvasRef.current;
@@ -1777,8 +2011,20 @@ class StockfishLiteEngine {
         let scale = 1;
         function applySize() {
           dpr = Math.min(window.devicePixelRatio || 1, 2);
-          const aw = Math.max(10, vw - 16);
-          const ah = Math.max(10, vh - 16);
+          // Measure the wrap's real padding instead of assuming 16: the
+          // stacked layout pads 6 per side, the desktop row 8, and this
+          // mount-time closure must stay exact across layout switches.
+          let padX = 16;
+          let padY = 16;
+          try {
+            const cs = window.getComputedStyle(wrap);
+            padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+            padY = (parseFloat(cs.paddingTop) || 0) + (parseFloat(cs.paddingBottom) || 0);
+          } catch (e) {
+            // Keep the fallback above.
+          }
+          const aw = Math.max(10, vw - padX);
+          const ah = Math.max(10, vh - padY);
           scale = Math.min(aw / W, ah / H);
           const cw = Math.max(1, Math.round(W * scale));
           const ch = Math.max(1, Math.round(H * scale));
@@ -1812,6 +2058,7 @@ class StockfishLiteEngine {
               startGame(g);
               setEvalInfo(null);
               setEngineError(null);
+              resetView();
             } else if (e.code === 'KeyU') {
               undo(g);
               setEvalInfo(null);
@@ -1822,6 +2069,7 @@ class StockfishLiteEngine {
             startGame(g);
             setEvalInfo(null);
             setEngineError(null);
+            resetView();
             return;
           }
           if (e.code === 'KeyU') {
@@ -1836,7 +2084,11 @@ class StockfishLiteEngine {
           else if (e.code === 'Enter' || e.code === 'Space') {
             if (!humanCanMove(g)) return;
             const { x, y } = g.cursor;
-            if (g.sel && g.legal.some((m) => m.tx === x && m.ty === y)) {
+            if (g.sel && g.sel.x === x && g.sel.y === y) {
+              // Re-activating the selected piece clears the selection.
+              g.sel = null;
+              g.legal = [];
+            } else if (g.sel && g.legal.some((m) => m.tx === x && m.ty === y)) {
               tryMoveTo(g, x, y);
             } else {
               selectAt(g, x, y);
@@ -1844,28 +2096,252 @@ class StockfishLiteEngine {
           }
         };
 
-        // Pointer: click/tap a piece of the side to move to select it,
-        // destination to move.
-        const onPointer = (e) => {
-          e.preventDefault();
+        // ----- board interaction: one pointer-event system for mouse
+        // and touch. Tap a piece of the side to move to select it, tap
+        // its destination to move; tap the selected piece again to
+        // deselect. Drag pans while zoomed; two fingers pinch-zoom;
+        // taps right after a pinch are swallowed (PINCH_GRACE) so
+        // lifting fingers never plays a move. Mouse clicks stay
+        // immediate; only non-mouse pointers get the TAP_MS limit.
+        const handleTap = (ev) => {
+          // Menus/game-over: any tap starts or restarts (mirrors
+          // Enter/Space/R on the keyboard).
+          if (g.state !== 'playing') {
+            g.pressed.start = true;
+            return;
+          }
           if (!humanCanMove(g)) return;
           const rect = canvas.getBoundingClientRect();
           if (!rect.width || !rect.height) return;
-          const lx = (e.clientX - rect.left) * (W / rect.width);
-          const ly = (e.clientY - rect.top) * (H / rect.height);
-          const x = Math.floor(lx / CELL);
-          const y = Math.floor((ly - HUD_H) / CELL);
-          if (!inBounds(x, y)) {
+          const p = clientToBoard(ev.clientX, ev.clientY, rect);
+          if (p === null) return;
+          const c = viewToContent(p, viewRef.current);
+          const cell = cellAt(c.x, c.y);
+          if (cell === null) {
             g.sel = null;
             g.legal = [];
             return;
           }
+          const { x, y } = cell;
           g.cursor = { x, y };
+          if (g.sel && g.sel.x === x && g.sel.y === y) {
+            g.sel = null;
+            g.legal = [];
+            return;
+          }
           if (g.sel && g.legal.some((m) => m.tx === x && m.ty === y)) {
             tryMoveTo(g, x, y);
             return;
           }
           selectAt(g, x, y);
+        };
+
+        const onPointerDown = (ev) => {
+          if (ev.pointerType === 'mouse' && ev.button !== 0) return;
+          ev.preventDefault();
+          if (canvas.setPointerCapture) {
+            try {
+              canvas.setPointerCapture(ev.pointerId);
+            } catch {
+              /* capture is best-effort */
+            }
+          }
+          const gest = gestRef.current;
+          gest.pointers.set(ev.pointerId, {
+            x: ev.clientX,
+            y: ev.clientY,
+            t: nowMs(),
+            type: ev.pointerType,
+            moved: false,
+          });
+          if (gest.pointers.size === 1) {
+            gest.mode = 'idle';
+            gest.down = {
+              id: ev.pointerId,
+              x: ev.clientX,
+              y: ev.clientY,
+              t: nowMs(),
+              type: ev.pointerType,
+            };
+          } else if (gest.pointers.size === 2) {
+            // Second finger down: start a pinch anchored at the current
+            // view, so later moves cannot drift the anchor.
+            const pts = [...gest.pointers.values()];
+            const rect = canvas.getBoundingClientRect();
+            const mid =
+              rect && rect.width > 0
+                ? clientToBoard(
+                    (pts[0].x + pts[1].x) / 2,
+                    (pts[0].y + pts[1].y) / 2,
+                    rect,
+                  )
+                : null;
+            if (mid === null) return;
+            gest.mode = 'pinch';
+            gest.down = null;
+            gest.pinch = {
+              dist0: Math.max(
+                1,
+                Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+              ),
+              scale0: viewRef.current.scale,
+              ox0: viewRef.current.ox,
+              oy0: viewRef.current.oy,
+              mid0x: mid.x,
+              mid0y: mid.y,
+            };
+          }
+        };
+
+        const onPointerMove = (ev) => {
+          const gest = gestRef.current;
+          const p = gest.pointers.get(ev.pointerId);
+          if (!p) return; // plain mouse hover: nothing to track
+          const dx = ev.clientX - p.x;
+          const dy = ev.clientY - p.y;
+          p.x = ev.clientX;
+          p.y = ev.clientY;
+          if (gest.mode === 'pinch' && gest.pinch) {
+            const pts = [...gest.pointers.values()].slice(0, 2);
+            if (pts.length < 2) return;
+            const dist = Math.max(
+              1,
+              Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y),
+            );
+            const rect = canvas.getBoundingClientRect();
+            const mid =
+              rect && rect.width > 0
+                ? clientToBoard(
+                    (pts[0].x + pts[1].x) / 2,
+                    (pts[0].y + pts[1].y) / 2,
+                    rect,
+                  )
+                : null;
+            if (mid !== null) {
+              // Mutate the view only; the rAF loop redraws next frame.
+              viewRef.current = pinchView(
+                gest.pinch.scale0,
+                gest.pinch.ox0,
+                gest.pinch.oy0,
+                gest.pinch.mid0x,
+                gest.pinch.mid0y,
+                gest.pinch.scale0 * (dist / gest.pinch.dist0),
+                mid.x,
+                mid.y,
+                W,
+                H,
+              );
+            }
+            return;
+          }
+          if (gest.down && ev.pointerId === gest.down.id) {
+            const total = Math.hypot(
+              ev.clientX - gest.down.x,
+              ev.clientY - gest.down.y,
+            );
+            if (total > TAP_SLOP) p.moved = true;
+            if (p.moved) {
+              if (gest.mode === 'idle') gest.mode = 'drag';
+              if (gest.mode === 'drag' && viewRef.current.scale > 1) {
+                // Pan: convert the client-px delta into board units.
+                const rect = canvas.getBoundingClientRect();
+                const s = rect
+                  ? Math.min(rect.width / W, rect.height / H)
+                  : 0;
+                if (s > 0) {
+                  viewRef.current = clampView(
+                    {
+                      scale: viewRef.current.scale,
+                      ox: viewRef.current.ox + dx / s,
+                      oy: viewRef.current.oy + dy / s,
+                    },
+                    W,
+                    H,
+                  );
+                }
+              }
+            }
+          }
+        };
+
+        const onPointerUp = (ev) => {
+          const gest = gestRef.current;
+          const p = gest.pointers.get(ev.pointerId);
+          gest.pointers.delete(ev.pointerId);
+          if (canvas.releasePointerCapture) {
+            try {
+              canvas.releasePointerCapture(ev.pointerId);
+            } catch {
+              /* capture is best-effort */
+            }
+          }
+          if (!p) return;
+          if (gest.mode === 'pinch') {
+            if (gest.pointers.size === 1) {
+              // One finger left after a pinch: keep panning with it.
+              const restId = [...gest.pointers.keys()][0];
+              const rest = gest.pointers.get(restId);
+              gest.mode = viewRef.current.scale > 1 ? 'drag' : 'idle';
+              gest.down = {
+                id: restId,
+                x: rest.x,
+                y: rest.y,
+                t: nowMs(),
+                type: rest.type,
+              };
+            } else {
+              gest.mode = 'idle';
+              gest.pinch = null;
+              gest.pinchEndAt = nowMs();
+              viewRef.current = clampView(viewRef.current, W, H);
+              setViewTick((x) => x + 1);
+            }
+            return;
+          }
+          const wasDrag = gest.mode === 'drag' || p.moved;
+          gest.mode = 'idle';
+          gest.down = null;
+          if (wasDrag) return;
+          // A tap: short press, no slop — unless it lands right after a
+          // pinch. The press-duration limit guards against long touches
+          // on touch screens; a slow deliberate mouse click still counts.
+          const now = nowMs();
+          if (now - gest.pinchEndAt < PINCH_GRACE) return;
+          if (ev.pointerType !== 'mouse' && now - p.t > TAP_MS) return;
+          handleTap(ev);
+        };
+
+        const onPointerCancel = (ev) => {
+          const gest = gestRef.current;
+          gest.pointers.delete(ev.pointerId);
+          if (gest.pointers.size === 0) {
+            gest.mode = 'idle';
+            gest.down = null;
+            gest.pinch = null;
+          } else if (gest.mode === 'pinch' && gest.pointers.size === 1) {
+            // A finger was cancelled mid-pinch: continue with the remainder.
+            const restId = [...gest.pointers.keys()][0];
+            const rest = gest.pointers.get(restId);
+            gest.mode = viewRef.current.scale > 1 ? 'drag' : 'idle';
+            gest.down = {
+              id: restId,
+              x: rest.x,
+              y: rest.y,
+              t: nowMs(),
+              type: rest.type,
+            };
+          }
+        };
+
+        // Mouse wheel over the board zooms around the cursor (desktop).
+        // Native listener so preventDefault works (React wheel is passive).
+        const onWheel = (ev) => {
+          ev.preventDefault();
+          const rect = canvas.getBoundingClientRect();
+          if (!rect.width || !rect.height) return;
+          const p = clientToBoard(ev.clientX, ev.clientY, rect);
+          if (p === null) return;
+          zoomAt(p.x, p.y, ev.deltaY < 0 ? 1.18 : 1 / 1.18);
         };
 
         // Fixed 60 Hz simulation step with a frame accumulator; rendering
@@ -1892,7 +2368,7 @@ class StockfishLiteEngine {
             ctl.refreshAnalysis();
           }
           ctx.setTransform(scale * dpr, 0, 0, scale * dpr, 0, 0);
-          draw(ctx, g);
+          draw(ctx, g, viewRef.current);
         };
 
         const ro = new ResizeObserver(resize);
@@ -1907,14 +2383,22 @@ class StockfishLiteEngine {
         }
         raf = requestAnimationFrame(loop);
         window.addEventListener('keydown', onKeyDown);
-        canvas.addEventListener('pointerdown', onPointer);
+        canvas.addEventListener('pointerdown', onPointerDown);
+        canvas.addEventListener('pointermove', onPointerMove);
+        canvas.addEventListener('pointerup', onPointerUp);
+        canvas.addEventListener('pointercancel', onPointerCancel);
+        canvas.addEventListener('wheel', onWheel, { passive: false });
 
         return () => {
           mounted = false;
           cancelAnimationFrame(raf);
           ro.disconnect();
           window.removeEventListener('keydown', onKeyDown);
-          canvas.removeEventListener('pointerdown', onPointer);
+          canvas.removeEventListener('pointerdown', onPointerDown);
+          canvas.removeEventListener('pointermove', onPointerMove);
+          canvas.removeEventListener('pointerup', onPointerUp);
+          canvas.removeEventListener('pointercancel', onPointerCancel);
+          canvas.removeEventListener('wheel', onWheel);
           // Never leak the engine workers when the panel unmounts.
           ctl.engine?.destroy();
           ctl.analysisEngine?.destroy();
@@ -1987,6 +2471,7 @@ class StockfishLiteEngine {
         startGame(ref.g);
         setEvalInfo(null);
         setEngineError(null);
+        resetView();
       };
 
       // Evaluation readout: White-positive fraction for the bar, compact
@@ -2014,6 +2499,13 @@ class StockfishLiteEngine {
         const el = movesScrollRef.current;
         if (el) el.scrollTop = el.scrollHeight;
       }, [movesVersion]);
+
+      // Mirror the touch-UI flag into the game object so the canvas
+      // overlay (menu help line) can pick the right controls hint.
+      useEffect(() => {
+        const ref = gameRef.current;
+        if (ref) ref.g.touchUI = dev.touchUI;
+      }, [dev.touchUI]);
 
       // Move-history rows for the side panel: numbered pairs of SAN with
       // optional eval badges; the ply just played is highlighted.
@@ -2097,133 +2589,76 @@ class StockfishLiteEngine {
         );
       }
 
-      return h(
+      // ----- controls shared between the desktop and stacked layouts -----
+      const btnStyle = (active) => controlButtonStyle(active, dev.touchUI);
+
+      const opponentRow = h(
         'div',
-        {
-          style: {
-            display: 'flex',
-            flexDirection: 'column',
-            width: '100%',
-            height: '100%',
-            minWidth: 0,
-            minHeight: 0,
-            overflow: 'hidden',
-            background: 'var(--dsw-alias-bg-base)',
-            color: 'var(--dsw-alias-label-primary)',
-          },
-        },
-        // Component-local style: the thinking-dot pulse, removed on unmount.
-        h(
-          'style',
-          null,
-          '@keyframes chess-lite-pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }',
-        ),
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: 10,
-              padding: '10px 16px',
-              borderBottom: '1px solid var(--dsw-alias-border-l1)',
-              background: 'var(--dsw-alias-bg-layer-1)',
-              flexShrink: 0,
-            },
-          },
+        { key: 'opponentRow', style: { display: 'flex', alignItems: 'center', gap: 6 } },
+        [
           h(
-            'div',
-            { style: { fontWeight: 700, fontSize: 15, whiteSpace: 'nowrap' } },
-            t('panel.label'),
+            'span',
+            { key: 'l', style: { color: 'var(--dsw-alias-label-secondary)' } },
+            t('opponent'),
           ),
-          h(
-            'div',
-            {
-              style: {
-                marginLeft: 'auto',
-                fontSize: 12,
-                color: 'var(--dsw-alias-label-secondary)',
-                textAlign: 'right',
-              },
-            },
-            t('controls'),
-          ),
-        ),
-        // Controls row: opponent mode, side, Elo, status, eval, actions.
-        h(
-          'div',
-          {
-            style: {
-              display: 'flex',
-              alignItems: 'center',
-              gap: 10,
-              flexWrap: 'wrap',
-              padding: '8px 16px',
-              borderBottom: '1px solid var(--dsw-alias-border-l1)',
-              background: 'var(--dsw-alias-bg-layer-1)',
-              flexShrink: 0,
-              fontSize: 12,
-            },
-          },
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-            h(
-              'span',
-              { style: { color: 'var(--dsw-alias-label-secondary)' } },
-              t('opponent'),
-            ),
-            h(
-              'div',
-              { style: { display: 'flex', gap: 4 } },
-              h(
-                'button',
-                {
-                  type: 'button',
-                  'aria-pressed': mode === 'local',
-                  onClick: () => changeMode('local'),
-                  style: controlButtonStyle(mode === 'local'),
-                },
-                t('modeLocal'),
-              ),
-              h(
-                'button',
-                {
-                  type: 'button',
-                  'aria-pressed': mode === 'engine',
-                  onClick: () => changeMode('engine'),
-                  style: controlButtonStyle(mode === 'engine'),
-                },
-                t('modeEngine'),
-              ),
-            ),
-          ),
-          h(
-            'div',
-            { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+          h('div', { key: 'b', style: { display: 'flex', gap: 4 } }, [
             h(
               'button',
               {
+                key: 'local',
                 type: 'button',
-                'aria-pressed': analyze,
-                onClick: changeAnalyze,
-                title: t('analyze'),
-                style: controlButtonStyle(analyze),
+                'aria-pressed': mode === 'local',
+                onClick: () => changeMode('local'),
+                style: btnStyle(mode === 'local'),
               },
-              t('analyze'),
+              t('modeLocal'),
             ),
-            analyze && analyzing
-              ? h(
-                  'span',
-                  {
-                    style: {
-                      display: 'inline-flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      color: 'var(--dsw-alias-label-secondary)',
-                    },
+            h(
+              'button',
+              {
+                key: 'engine',
+                type: 'button',
+                'aria-pressed': mode === 'engine',
+                onClick: () => changeMode('engine'),
+                style: btnStyle(mode === 'engine'),
+              },
+              t('modeEngine'),
+            ),
+          ]),
+        ],
+      );
+
+      const analyzeRow = h(
+        'div',
+        { key: 'analyzeRow', style: { display: 'flex', alignItems: 'center', gap: 6 } },
+        [
+          h(
+            'button',
+            {
+              key: 'btn',
+              type: 'button',
+              'aria-pressed': analyze,
+              onClick: changeAnalyze,
+              title: t('analyze'),
+              style: btnStyle(analyze),
+            },
+            t('analyze'),
+          ),
+          analyze && analyzing
+            ? h(
+                'span',
+                {
+                  key: 'pulse',
+                  style: {
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    color: 'var(--dsw-alias-label-secondary)',
                   },
+                },
+                [
                   h('span', {
+                    key: 'dot',
                     style: {
                       width: 6,
                       height: 6,
@@ -2234,340 +2669,290 @@ class StockfishLiteEngine {
                     },
                   }),
                   t('analyzing'),
-                )
-              : null,
-            analysisError
-              ? h(
-                  'span',
-                  {
-                    style: { color: 'var(--dsw-alias-state-warn-primary)' },
-                    title: analysisError,
-                  },
-                  t('analysisUnavailable'),
-                )
-              : null,
-          ),
-          mode === 'engine'
-            ? h(
-                React.Fragment,
-                null,
-                h(
-                  'div',
-                  { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-                  h(
-                    'span',
-                    { style: { color: 'var(--dsw-alias-label-secondary)' } },
-                    t('playAs'),
-                  ),
-                  h(
-                    'div',
-                    { style: { display: 'flex', gap: 4 } },
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        'aria-pressed': playerColor === 'w',
-                        onClick: () => changeColor('w'),
-                        style: controlButtonStyle(playerColor === 'w'),
-                      },
-                      t('colorWhite'),
-                    ),
-                    h(
-                      'button',
-                      {
-                        type: 'button',
-                        'aria-pressed': playerColor === 'b',
-                        onClick: () => changeColor('b'),
-                        style: controlButtonStyle(playerColor === 'b'),
-                      },
-                      t('colorBlack'),
-                    ),
-                  ),
-                ),
-                h(
-                  'div',
-                  { style: { display: 'flex', alignItems: 'center', gap: 6 } },
-                  h(
-                    'span',
-                    { style: { color: 'var(--dsw-alias-label-secondary)' } },
-                    t('strength'),
-                  ),
-                  h('input', {
-                    type: 'range',
-                    min: ELO_UI_MIN,
-                    max: ELO_UI_MAX,
-                    step: 10,
-                    value: elo,
-                    onChange: (e) => changeElo(Number(e.target.value)),
-                    'aria-label': t('strength'),
-                    'aria-valuetext': String(elo),
-                    style: {
-                      width: 120,
-                      accentColor: 'var(--dsw-alias-brand-primary)',
-                    },
-                  }),
-                  h(
-                    'span',
-                    {
-                      style: {
-                        minWidth: 34,
-                        fontVariantNumeric: 'tabular-nums',
-                      },
-                    },
-                    String(elo),
-                  ),
-                ),
+                ],
               )
             : null,
-          thinking
+          analysisError
             ? h(
                 'span',
                 {
-                  style: {
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 6,
-                    color: 'var(--dsw-alias-label-secondary)',
-                  },
+                  key: 'err',
+                  style: { color: 'var(--dsw-alias-state-warn-primary)' },
+                  title: analysisError,
                 },
-                h('span', {
+                t('analysisUnavailable'),
+              )
+            : null,
+        ].filter(Boolean),
+      );
+
+      const playAsRow =
+        mode === 'engine'
+          ? h(
+              'div',
+              { key: 'playAsRow', style: { display: 'flex', alignItems: 'center', gap: 6 } },
+              [
+                h(
+                  'span',
+                  { key: 'l', style: { color: 'var(--dsw-alias-label-secondary)' } },
+                  t('playAs'),
+                ),
+                h('div', { key: 'b', style: { display: 'flex', gap: 4 } }, [
+                  h(
+                    'button',
+                    {
+                      key: 'w',
+                      type: 'button',
+                      'aria-pressed': playerColor === 'w',
+                      onClick: () => changeColor('w'),
+                      style: btnStyle(playerColor === 'w'),
+                    },
+                    t('colorWhite'),
+                  ),
+                  h(
+                    'button',
+                    {
+                      key: 'b',
+                      type: 'button',
+                      'aria-pressed': playerColor === 'b',
+                      onClick: () => changeColor('b'),
+                      style: btnStyle(playerColor === 'b'),
+                    },
+                    t('colorBlack'),
+                  ),
+                ]),
+              ],
+            )
+          : null;
+
+      const eloRow =
+        mode === 'engine'
+          ? h(
+              'div',
+              { key: 'eloRow', style: { display: 'flex', alignItems: 'center', gap: 6 } },
+              [
+                h(
+                  'span',
+                  { key: 'l', style: { color: 'var(--dsw-alias-label-secondary)' } },
+                  t('strength'),
+                ),
+                h('input', {
+                  key: 'slider',
+                  type: 'range',
+                  min: ELO_UI_MIN,
+                  max: ELO_UI_MAX,
+                  step: 10,
+                  value: elo,
+                  onChange: (e) => changeElo(Number(e.target.value)),
+                  'aria-label': t('strength'),
+                  'aria-valuetext': String(elo),
                   style: {
-                    width: 6,
-                    height: 6,
-                    borderRadius: '50%',
-                    background: 'var(--dsw-alias-brand-primary)',
-                    display: 'inline-block',
-                    animation: 'chess-lite-pulse 1s ease-in-out infinite',
+                    width: 120,
+                    accentColor: 'var(--dsw-alias-brand-primary)',
                   },
                 }),
-                t('thinking'),
-              )
-            : null,
-          engineError && mode === 'local'
-            ? h(
-                'span',
-                {
-                  style: { color: 'var(--dsw-alias-state-warn-primary)' },
-                  title: engineError,
-                },
-                t('engineUnavailable'),
-              )
-            : null,
-          h(
-            'div',
+                h(
+                  'span',
+                  {
+                    key: 'v',
+                    style: {
+                      minWidth: 34,
+                      fontVariantNumeric: 'tabular-nums',
+                    },
+                  },
+                  String(elo),
+                ),
+              ],
+            )
+          : null;
+
+      const thinkingRow = thinking
+        ? h(
+            'span',
             {
+              key: 'thinking',
               style: {
-                marginLeft: 'auto',
-                display: 'flex',
+                display: 'inline-flex',
                 alignItems: 'center',
-                gap: 8,
+                gap: 6,
+                color: 'var(--dsw-alias-label-secondary)',
               },
             },
-            h(
-              'div',
-              {
-                role: 'img',
-                'aria-label': `${t('evalLabel')}: ${evalText}`,
-                title: `${t('evalLabel')} ${evalText}`,
+            [
+              h('span', {
+                key: 'dot',
                 style: {
-                  width: 120,
-                  height: 8,
-                  borderRadius: 4,
-                  overflow: 'hidden',
-                  background: '#141b2c',
-                  border: '1px solid var(--dsw-alias-border-l1)',
+                  width: 6,
+                  height: 6,
+                  borderRadius: '50%',
+                  background: 'var(--dsw-alias-brand-primary)',
+                  display: 'inline-block',
+                  animation: 'chess-lite-pulse 1s ease-in-out infinite',
                 },
-              },
-              evalFraction === null
-                ? null
-                : h('div', {
-                    style: {
-                      width: `${Math.round(evalFraction * 100)}%`,
-                      height: '100%',
-                      background: '#e8eaf0',
-                      transition: 'width 300ms ease',
-                    },
-                  }),
-            ),
-            h(
+              }),
+              t('thinking'),
+            ],
+          )
+        : null;
+
+      const engineErrorRow =
+        engineError && mode === 'local'
+          ? h(
               'span',
               {
-                style: {
-                  minWidth: 40,
-                  textAlign: 'right',
-                  fontVariantNumeric: 'tabular-nums',
-                  color: 'var(--dsw-alias-label-secondary)',
-                },
+                key: 'engineError',
+                style: { color: 'var(--dsw-alias-state-warn-primary)' },
+                title: engineError,
               },
-              evalText,
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: doUndo,
-                style: controlButtonStyle(false),
+              t('engineUnavailable'),
+            )
+          : null;
+
+      // Evaluation bar + compact readout.
+      const evalBar = h(
+        'div',
+        {
+          key: 'evalBar',
+          role: 'img',
+          'aria-label': `${t('evalLabel')}: ${evalText}`,
+          title: `${t('evalLabel')} ${evalText}`,
+          style: {
+            width: 120,
+            height: 8,
+            borderRadius: 4,
+            overflow: 'hidden',
+            background: '#141b2c',
+            border: '1px solid var(--dsw-alias-border-l1)',
+          },
+        },
+        evalFraction === null
+          ? null
+          : h('div', {
+              key: 'fill',
+              style: {
+                width: `${Math.round(evalFraction * 100)}%`,
+                height: '100%',
+                background: '#e8eaf0',
+                transition: 'width 300ms ease',
               },
-              t('undo'),
-            ),
-            h(
-              'button',
-              {
-                type: 'button',
-                onClick: doNewGame,
-                style: controlButtonStyle(false),
-              },
-              t('newGame'),
-            ),
-          ),
-        ),
-        // Main row: board on the left, info panel on the right.
+            }),
+      );
+      const evalReadout = h(
+        'span',
+        {
+          key: 'evalText',
+          style: {
+            minWidth: 40,
+            textAlign: 'right',
+            fontVariantNumeric: 'tabular-nums',
+            color: 'var(--dsw-alias-label-secondary)',
+          },
+        },
+        evalText,
+      );
+
+      const undoBtn = h(
+        'button',
+        { key: 'undo', type: 'button', onClick: doUndo, style: btnStyle(false) },
+        t('undo'),
+      );
+      const newGameBtn = h(
+        'button',
+        { key: 'newGame', type: 'button', onClick: doNewGame, style: btnStyle(false) },
+        t('newGame'),
+      );
+
+      // ----- move list + analysis section (shared by both layouts) -----
+      const movesListNode = (scrollStyle) =>
         h(
           'div',
           {
+            key: 'movesList',
+            ref: movesScrollRef,
             style: {
-              flex: 1,
-              minHeight: 0,
-              minWidth: 0,
-              display: 'flex',
-              alignItems: 'stretch',
+              overflowX: 'hidden',
+              padding: '2px 10px 6px',
+              fontFamily: MONO_FONT,
+              ...scrollStyle,
             },
           },
-          h(
+          moveNodes.length > 0
+            ? moveNodes
+            : h(
+                'span',
+                {
+                  key: 'empty',
+                  style: { color: 'var(--dsw-alias-label-secondary)' },
+                },
+                '—',
+              ),
+        );
+
+      const analysisNode = analyze
+        ? h(
             'div',
             {
-              ref: wrapRef,
+              key: 'analysis',
               style: {
-                flex: 1,
-                minHeight: 0,
-                minWidth: 0,
-                display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'center',
-                overflow: 'hidden',
-                padding: 8,
-                touchAction: 'none',
-              },
-            },
-            h('canvas', {
-              ref: canvasRef,
-              role: 'img',
-              'aria-label': t('title'),
-              style: {
-                display: 'block',
-                background: '#0d1322',
-                borderRadius: 4,
-                touchAction: 'none',
-              },
-            }),
-          ),
-          // Right-side info panel: move-history list + realtime analysis.
-          h(
-            'div',
-            {
-              style: {
-                width: PANEL_WIDTH,
+                borderTop: '1px solid var(--dsw-alias-border-l1)',
+                padding: '6px 10px 8px',
                 flexShrink: 0,
-                minHeight: 0,
                 display: 'flex',
                 flexDirection: 'column',
-                borderLeft: '1px solid var(--dsw-alias-border-l1)',
-                background: 'var(--dsw-alias-bg-layer-1)',
-                fontSize: 12,
+                gap: 4,
               },
             },
-            // --- Moves section ---
-            h(
-              'div',
-              {
-                style: {
-                  ...PANEL_HEADER_STYLE,
-                  padding: '6px 10px 2px',
-                  flexShrink: 0,
-                },
-              },
-              t('moveHistory'),
-            ),
-            h(
-              'div',
-              {
-                ref: movesScrollRef,
-                style: {
-                  flex: 1,
-                  minHeight: 0,
-                  overflowY: 'auto',
-                  overflowX: 'hidden',
-                  padding: '2px 10px 6px',
-                  fontFamily: MONO_FONT,
-                },
-              },
-              moveNodes.length > 0
-                ? moveNodes
-                : h(
-                    'span',
-                    { style: { color: 'var(--dsw-alias-label-secondary)' } },
-                    '—',
-                  ),
-            ),
-            // --- Analysis section (only while the Analyze toggle is on) ---
-            analyze
-              ? h(
-                  'div',
-                  {
-                    style: {
-                      borderTop: '1px solid var(--dsw-alias-border-l1)',
-                      padding: '6px 10px 8px',
-                      flexShrink: 0,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 4,
-                    },
+            [
+              h('div', { key: 'head', style: PANEL_HEADER_STYLE }, t('analysis')),
+              h(
+                'div',
+                {
+                  key: 'score',
+                  style: {
+                    display: 'flex',
+                    alignItems: 'baseline',
+                    gap: 6,
+                    flexWrap: 'wrap',
                   },
-                  h('div', { style: PANEL_HEADER_STYLE }, t('analysis')),
-                  // Evaluation, depth, and the realtime "Analyzing…" pulse.
+                },
+                [
                   h(
-                    'div',
-                    {
-                      style: {
-                        display: 'flex',
-                        alignItems: 'baseline',
-                        gap: 6,
-                        flexWrap: 'wrap',
-                      },
-                    },
-                    h(
-                      'span',
-                      { style: { fontWeight: 700, fontSize: 14 } },
-                      analysisInfo
-                        ? fmtEval(analysisInfo.cp, analysisInfo.mate)
-                        : '—',
-                    ),
+                    'span',
+                    { key: 'val', style: { fontWeight: 700, fontSize: 14 } },
                     analysisInfo
-                      ? h(
-                          'span',
-                          {
-                            style: {
-                              fontSize: 10,
-                              color: 'var(--dsw-alias-label-secondary)',
-                            },
-                            title: `depth ${analysisInfo.depth}`,
+                      ? fmtEval(analysisInfo.cp, analysisInfo.mate)
+                      : '—',
+                  ),
+                  analysisInfo
+                    ? h(
+                        'span',
+                        {
+                          key: 'depth',
+                          style: {
+                            fontSize: 10,
+                            color: 'var(--dsw-alias-label-secondary)',
                           },
-                          `d${analysisInfo.depth}`,
-                        )
-                      : null,
-                    analyzing
-                      ? h(
-                          'span',
-                          {
-                            style: {
-                              display: 'inline-flex',
-                              alignItems: 'center',
-                              gap: 4,
-                              fontSize: 10,
-                              color: 'var(--dsw-alias-label-secondary)',
-                            },
+                          title: `depth ${analysisInfo.depth}`,
+                        },
+                        `d${analysisInfo.depth}`,
+                      )
+                    : null,
+                  analyzing
+                    ? h(
+                        'span',
+                        {
+                          key: 'pulse',
+                          style: {
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: 4,
+                            fontSize: 10,
+                            color: 'var(--dsw-alias-label-secondary)',
                           },
+                        },
+                        [
                           h('span', {
+                            key: 'dot',
                             style: {
                               width: 5,
                               height: 5,
@@ -2580,55 +2965,478 @@ class StockfishLiteEngine {
                             },
                           }),
                           t('analyzing'),
-                        )
-                      : null,
-                  ),
-                  // Best line: wraps across lines in the narrow panel.
-                  h(
-                    'div',
-                    {
-                      style: {
-                        fontFamily: MONO_FONT,
-                        fontSize: 11,
-                        lineHeight: 1.5,
-                        whiteSpace: 'normal',
-                        wordBreak: 'break-word',
-                      },
-                    },
-                    h(
-                      'span',
-                      {
-                        style: {
-                          color: 'var(--dsw-alias-label-secondary)',
-                          marginRight: 4,
-                        },
-                      },
-                      `${t('bestLine')}:`,
-                    ),
-                    analysisInfo && analysisInfo.pv.length > 0
-                      ? analysisInfo.pv.join(' ') +
-                        (analysisInfo.pv.length >= PV_DISPLAY_MOVES
-                          ? ' …'
-                          : '')
-                      : '—',
-                  ),
-                  // Failure notice (the toggle also switches itself off).
-                  analysisError
-                    ? h(
-                        'div',
-                        {
-                          style: {
-                            color: 'var(--dsw-alias-state-warn-primary)',
-                          },
-                          title: analysisError,
-                        },
-                        t('analysisUnavailable'),
+                        ],
                       )
                     : null,
-                )
-              : null,
+                ].filter(Boolean),
+              ),
+              h(
+                'div',
+                {
+                  key: 'pv',
+                  style: {
+                    fontFamily: MONO_FONT,
+                    fontSize: 11,
+                    lineHeight: 1.5,
+                    whiteSpace: 'normal',
+                    wordBreak: 'break-word',
+                  },
+                },
+                [
+                  h(
+                    'span',
+                    {
+                      key: 'label',
+                      style: {
+                        color: 'var(--dsw-alias-label-secondary)',
+                        marginRight: 4,
+                      },
+                    },
+                    `${t('bestLine')}:`,
+                  ),
+                  analysisInfo && analysisInfo.pv.length > 0
+                    ? analysisInfo.pv.join(' ') +
+                      (analysisInfo.pv.length >= PV_DISPLAY_MOVES ? ' …' : '')
+                    : '—',
+                ],
+              ),
+              // Failure notice (the toggle also switches itself off).
+              analysisError
+                ? h(
+                    'div',
+                    {
+                      key: 'err',
+                      style: {
+                        color: 'var(--dsw-alias-state-warn-primary)',
+                      },
+                      title: analysisError,
+                    },
+                    t('analysisUnavailable'),
+                  )
+                : null,
+            ].filter(Boolean),
+          )
+        : null;
+
+      // ----- zoom controls overlaying the board -----
+      const zoomBtn = (glyph, label, onClick) =>
+        h(
+          'button',
+          {
+            key: glyph,
+            type: 'button',
+            onClick,
+            'aria-label': label,
+            title: label,
+            style: {
+              width: 34,
+              height: 34,
+              borderRadius: 8,
+              border: '1px solid var(--dsw-alias-border-l1)',
+              background: 'var(--dsw-alias-bg-layer-2)',
+              color: 'var(--dsw-alias-label-primary)',
+              fontSize: 16,
+              lineHeight: '32px',
+              padding: 0,
+              cursor: 'pointer',
+              font: 'inherit',
+              touchAction: 'manipulation',
+            },
+          },
+          glyph,
+        );
+
+      // Shown on touch devices (pinch is not discoverable otherwise) and
+      // whenever the view is zoomed/panned, so desktop wheel-zoom users
+      // get a way back. The reset glyph only appears off the default view.
+      const zoomed =
+        viewRef.current.scale !== 1 ||
+        viewRef.current.ox !== 0 ||
+        viewRef.current.oy !== 0;
+      const zoomCtrls =
+        dev.touchUI || zoomed
+          ? h(
+              'div',
+              {
+                key: 'zoomCtrls',
+                style: {
+                  position: 'absolute',
+                  right: 6,
+                  bottom: 6,
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 4,
+                  zIndex: 2,
+                },
+              },
+              [
+                zoomBtn('+', t('zoomIn'), () => zoomAt(W / 2, H / 2, 1.4)),
+                zoomBtn('\u2212', t('zoomOut'), () =>
+                  zoomAt(W / 2, H / 2, 1 / 1.4),
+                ),
+                zoomed ? zoomBtn('\u2316', t('zoomReset'), resetView) : null,
+              ].filter(Boolean),
+            )
+          : null;
+
+      // ----- board area (shared by both layouts) -----
+      // One node, one key, used by the row AND the stacked layout: React's
+      // keyed reconciliation reuses this subtree (and the canvas inside)
+      // when the breakpoint flips, so the mount-time canvas effect keeps
+      // live nodes instead of detached ones.
+      const boardWrapNode = h(
+        'div',
+        {
+          key: 'boardWrap',
+          ref: wrapRef,
+          style: {
+            ...(stacked
+              ? { flex: '1 1 auto', minHeight: 280 }
+              : { flex: 1, minHeight: 0 }),
+            minWidth: 0,
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            overflow: 'hidden',
+            padding: stacked ? 6 : 8,
+            position: 'relative',
+            touchAction: 'none',
+          },
+        },
+        [
+          h(
+            'div',
+            {
+              key: 'boardBox',
+              style: {
+                position: 'relative',
+                display: 'flex',
+                maxWidth: '100%',
+                maxHeight: '100%',
+              },
+            },
+            [
+              h('canvas', {
+                key: 'canvas',
+                ref: canvasRef,
+                role: 'img',
+                'aria-label': t('title'),
+                style: {
+                  display: 'block',
+                  background: '#0d1322',
+                  borderRadius: 4,
+                  touchAction: 'none',
+                  userSelect: 'none',
+                },
+              }),
+              zoomCtrls,
+            ],
           ),
-        ),
+        ],
+      );
+
+      const headerNode = h(
+        'div',
+        {
+          key: 'header',
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            padding: stacked ? '8px 12px' : '10px 16px',
+            borderBottom: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            flexShrink: 0,
+          },
+        },
+        [
+          h(
+            'span',
+            {
+              key: 'label',
+              style: {
+                fontWeight: 700,
+                fontSize: stacked ? 14 : 15,
+                whiteSpace: 'nowrap',
+              },
+            },
+            t('panel.label'),
+          ),
+          // Stacked layouts show the touch hint under the board instead.
+          stacked
+            ? null
+            : h(
+                'span',
+                {
+                  key: 'controlsHint',
+                  style: {
+                    marginLeft: 'auto',
+                    fontSize: 12,
+                    color: 'var(--dsw-alias-label-secondary)',
+                    textAlign: 'right',
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  },
+                },
+                t(dev.touchUI ? 'controlsTouch' : 'controls'),
+              ),
+        ].filter(Boolean),
+      );
+
+      // ----- desktop layout: controls row above, board + side panel -----
+      const controlsRowNode = h(
+        'div',
+        {
+          key: 'controlsRow',
+          style: {
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            flexWrap: 'wrap',
+            padding: '8px 16px',
+            borderBottom: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            flexShrink: 0,
+            fontSize: 12,
+          },
+        },
+        [
+          opponentRow,
+          analyzeRow,
+          playAsRow,
+          eloRow,
+          thinkingRow,
+          engineErrorRow,
+          h(
+            'div',
+            {
+              key: 'evalGroup',
+              style: {
+                marginLeft: 'auto',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+              },
+            },
+            [evalBar, evalReadout, undoBtn, newGameBtn],
+          ),
+        ],
+      );
+
+      const sidePanelNode = h(
+        'div',
+        {
+          key: 'side',
+          style: {
+            width: PANEL_WIDTH,
+            flexShrink: 0,
+            minHeight: 0,
+            display: 'flex',
+            flexDirection: 'column',
+            borderLeft: '1px solid var(--dsw-alias-border-l1)',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            fontSize: 12,
+          },
+        },
+        [
+          h(
+            'div',
+            {
+              key: 'movesHead',
+              style: {
+                ...PANEL_HEADER_STYLE,
+                padding: '6px 10px 2px',
+                flexShrink: 0,
+              },
+            },
+            t('moveHistory'),
+          ),
+          movesListNode({ flex: 1, minHeight: 0, overflowY: 'auto' }),
+          analysisNode,
+        ].filter(Boolean),
+      );
+
+      // ----- stacked (mobile) layout: board above, controls below -----
+      const toggleRow = (key, label, open, onToggle) =>
+        h(
+          'button',
+          {
+            key,
+            type: 'button',
+            onClick: onToggle,
+            style: {
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              width: '100%',
+              padding: '11px 12px',
+              background: 'transparent',
+              border: 'none',
+              borderTop: '1px solid var(--dsw-alias-border-l1)',
+              color: 'var(--dsw-alias-label-secondary)',
+              fontSize: 11.5,
+              fontWeight: 700,
+              textTransform: 'uppercase',
+              letterSpacing: 0.4,
+              cursor: 'pointer',
+              font: 'inherit',
+              touchAction: 'manipulation',
+            },
+          },
+          [
+            h('span', { key: 'l' }, label),
+            h('span', { key: 'c' }, open ? '\u25BE' : '\u25B8'),
+          ],
+        );
+
+      // Touch hint under the board (stacked layouts only).
+      const hintTextNode =
+        stacked && dev.touchUI
+          ? h(
+              'div',
+              {
+                key: 'hint',
+                style: {
+                  padding: '0 10px 6px',
+                  fontSize: 10.5,
+                  color: 'var(--dsh-alias-label-secondary)',
+                  textAlign: 'center',
+                },
+              },
+              t('controlsTouch'),
+            )
+          : null;
+
+      // Stacked-layout controls column: always-visible actions plus
+      // collapsible Settings and Moves sections.
+      const controlsNode = h(
+        'div',
+        {
+          key: 'controls',
+          style: {
+            flexShrink: 0,
+            borderTop: '1px solid var(--dsh-alias-border-l1)',
+            background: 'var(--dsh-alias-bg-layer-1)',
+          },
+        },
+        [
+          // Always-visible actions: eval readout + undo/new game.
+          h(
+            'div',
+            {
+              key: 'actions',
+              style: {
+                display: 'flex',
+                alignItems: 'center',
+                flexWrap: 'wrap',
+                gap: 8,
+                padding: 8,
+              },
+            },
+            [
+              thinkingRow,
+              engineErrorRow,
+              evalBar,
+              evalReadout,
+              undoBtn,
+              newGameBtn,
+            ].filter(Boolean),
+          ),
+          toggleRow(
+            'settingsToggle',
+            t('settings'),
+            showSettings,
+            () => setShowSettings((s) => !s),
+          ),
+          showSettings
+            ? h(
+                'div',
+                {
+                  key: 'settingsBody',
+                  style: {
+                    padding: '10px 12px 14px',
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 12,
+                  },
+                },
+                [opponentRow, analyzeRow, playAsRow, eloRow].filter(Boolean),
+              )
+            : null,
+          toggleRow(
+            'movesToggle',
+            t('moveHistory'),
+            showMoves,
+            () => setShowMoves((s) => !s),
+          ),
+          showMoves
+            ? h(
+                'div',
+                {
+                  key: 'movesBody',
+                  style: {
+                    maxHeight: 220,
+                    overflowY: 'auto',
+                    paddingBottom: 8,
+                  },
+                },
+                [movesListNode({}), analysisNode].filter(Boolean),
+              )
+            : null,
+        ].filter(Boolean),
+      );
+
+      // One body container for both layouts. boardWrapNode keeps the same
+      // key and stays a direct child here in row AND stacked mode, so React
+      // reuses the board/canvas DOM nodes across the breakpoint instead of
+      // remounting them — a remount would detach the nodes captured by the
+      // mount-time canvas effect (pointer listeners, ResizeObserver, rAF)
+      // and brick the board when the window is resized across the switch.
+      const bodyNode = h(
+        'div',
+        {
+          key: 'body',
+          style: {
+            flex: 1,
+            minHeight: 0,
+            minWidth: 0,
+            display: 'flex',
+            flexDirection: stacked ? 'column' : 'row',
+            ...(stacked ? { overflowY: 'auto' } : {}),
+          },
+        },
+        stacked
+          ? [boardWrapNode, hintTextNode, controlsNode].filter(Boolean)
+          : [boardWrapNode, sidePanelNode],
+      );
+
+      return h(
+        'div',
+        {
+          ref: dev.rootRef,
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            width: '100%',
+            height: '100%',
+            minWidth: 0,
+            minHeight: 0,
+            overflow: 'hidden',
+            background: 'var(--dsw-alias-bg-base)',
+            color: 'var(--dsw-alias-label-primary)',
+          },
+        },
+        [
+          // Component-local style: the thinking-dot pulse, removed on unmount.
+          h(
+            'style',
+            null,
+            '@keyframes chess-lite-pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }',
+          ),
+          headerNode,
+          ...(stacked ? [bodyNode] : [controlsRowNode, bodyNode]),
+        ],
       );
     }
 
@@ -2667,6 +3475,43 @@ class StockfishLiteEngine {
             ChessLiteGame,
           ),
         );
+      },
+      // Internals for node-based checks.
+      // Ignored by the loader at runtime.
+      _internals: {
+        // Board geometry.
+        CELL,
+        N,
+        BOARD,
+        HUD_H,
+        W,
+        H,
+        inBounds,
+        // Gesture constants.
+        MAX_SCALE,
+        TAP_SLOP,
+        TAP_MS,
+        PINCH_GRACE,
+        // Geometry / view-transform helpers (mobile layout + gestures).
+        nowMs,
+        clampScale,
+        clampView,
+        viewTransform,
+        clientToBoard,
+        viewToContent,
+        cellAt,
+        pinchView,
+        // Device detection.
+        touchCapable,
+        readDeviceInfo,
+        // Rules sanity (pure).
+        startBoard,
+        createGame,
+        startGame,
+        selectAt,
+        tryMoveTo,
+        undo,
+        humanCanMove,
       },
     };
   },
