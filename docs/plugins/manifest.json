@@ -1,0 +1,35 @@
+{
+  "generatedBy": "docs/sync.mjs",
+  "files": {
+    "plugins/@local/chess-lite/client.js": {
+      "source": "plugins/chess-lite/client.js",
+      "sha256": "105d615216712239574825d99d85404f7026599e7c8505b273e636fa21239299",
+      "bytes": 96340
+    },
+    "plugins/@local/chess-lite/icon.svg": {
+      "source": "plugins/chess-lite/icon.svg",
+      "sha256": "45ed6b686342077003c968de53f811da732f58ea26f924357cbf77a8c2f93c33",
+      "bytes": 585
+    },
+    "plugins/@local/chess-lite/public/stockfish/stockfish-19-lite-single.js": {
+      "source": "plugins/chess-lite/public/stockfish/stockfish-19-lite-single.js",
+      "sha256": "2ecba87750dc4dbd47085c1975610980f0cedba87ebab2e47a91f43ba5c3404c",
+      "bytes": 28360
+    },
+    "plugins/@local/chess-lite/public/stockfish/stockfish-19-lite-single.wasm": {
+      "source": "plugins/chess-lite/public/stockfish/stockfish-19-lite-single.wasm",
+      "sha256": "ee4f115bdb2d32cadf96cada104a05b5ec257d7ad6f57582190b49bc71f096de",
+      "bytes": 1845971
+    },
+    "plugins/xiangqi/client.js": {
+      "source": "plugins/xiangqi/client.js",
+      "sha256": "531731994be2546430715ee295ab76321c83e5a9aafba4796e97efb84b7904a7",
+      "bytes": 90431
+    },
+    "plugins/xiangqi/icon.svg": {
+      "source": "plugins/xiangqi/icon.svg",
+      "sha256": "7453e3656e3787bb2da98739a75acbe4dba4e4ca06c5e6949f9ac98b99d26046",
+      "bytes": 1025
+    }
+  }
+}

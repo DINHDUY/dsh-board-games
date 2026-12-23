@@ -1,0 +1,123 @@
+/* Shell styles for the DSH board-games host page. */
+:root {
+  color-scheme: light dark;
+
+  /* Design tokens the plugin panels read (--dsw-alias-*). */
+  --dsw-alias-bg-base: #f6f7f9;
+  --dsw-alias-bg-layer-1: #ffffff;
+  --dsw-alias-bg-layer-2: #eff2f5;
+  --dsw-alias-border-l1: #d0d7de;
+  --dsw-alias-brand-primary: #5b4bce;
+  --dsw-alias-label-primary: #1c2024;
+  --dsw-alias-label-secondary: #57606a;
+  --dsw-alias-state-error-primary: #cf222e;
+  --dsw-alias-state-success-primary: #1a7f37;
+  --dsw-alias-state-warn-primary: #9a6700;
+
+  --line: var(--dsw-alias-border-l1);
+  --muted: var(--dsw-alias-label-secondary);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --dsw-alias-bg-base: #0d1117;
+    --dsw-alias-bg-layer-1: #161b22;
+    --dsw-alias-bg-layer-2: #21262d;
+    --dsw-alias-border-l1: #30363d;
+    --dsw-alias-brand-primary: #a99df2;
+    --dsw-alias-label-primary: #e6edf3;
+    --dsw-alias-label-secondary: #8b949e;
+    --dsw-alias-state-error-primary: #f85149;
+    --dsw-alias-state-success-primary: #3fb950;
+    --dsw-alias-state-warn-primary: #d29922;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { height: 100%; }
+body {
+  margin: 0;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  line-height: 1.5;
+}
+
+#app {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  grid-template-rows: auto 1fr;
+  grid-template-areas:
+    "header header"
+    "nav    main";
+  height: 100vh;
+}
+
+header {
+  grid-area: header;
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--line);
+  background: var(--dsw-alias-bg-layer-1);
+}
+header h1 { margin: 0; font-size: 18px; }
+header .tagline { color: var(--muted); font-size: 13px; }
+header a { color: var(--dsw-alias-brand-primary); font-size: 13px; margin-left: auto; }
+
+#nav {
+  grid-area: nav;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 0;
+  border-right: 1px solid var(--line);
+  background: var(--dsw-alias-bg-layer-1);
+}
+.nav-btn {
+  width: 44px;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+  padding: 0;
+}
+.nav-btn:hover { background: var(--dsw-alias-bg-layer-2); }
+.nav-btn.active { border-color: var(--dsw-alias-brand-primary); }
+
+#main {
+  grid-area: main;
+  overflow: auto;
+  padding: 20px;
+  display: flex;
+  justify-content: center;
+  align-items: flex-start;
+}
+#main > * { max-width: 100%; }
+
+.placeholder { color: var(--muted); }
+
+#status {
+  position: fixed;
+  inset: auto 16px 16px 16px;
+  background: var(--dsw-alias-state-warn-primary);
+  color: #fff;
+  border-radius: 8px;
+  padding: 10px 14px;
+  font-size: 13px;
+}
+
+details.install {
+  grid-area: none;
+}
+footer.about {
+  margin-top: 24px;
+  color: var(--muted);
+  font-size: 13px;
+}

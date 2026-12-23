@@ -3,112 +3,30 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>DINHDUY/dsh-board-games — DeepSeek Harness plugins</title>
-<meta name="description" content="Board games">
-<style>
-:root {
-  color-scheme: light dark;
-  --bg: #f6f7f9;
-  --card: #ffffff;
-  --fg: #1c2024;
-  --muted: #57606a;
-  --line: #d0d7de;
-  --accent: #5b4bce;
-  --code-bg: #eff2f5;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0d1117;
-    --card: #161b22;
-    --fg: #e6edf3;
-    --muted: #8b949e;
-    --line: #30363d;
-    --accent: #a99df2;
-    --code-bg: #21262d;
-  }
-}
-* { box-sizing: border-box; }
-body {
-  margin: 0;
-  background: var(--bg);
-  color: var(--fg);
-  font-family: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  line-height: 1.6;
-}
-main { max-width: 720px; margin: 0 auto; padding: 40px 20px 64px; }
-h1 { margin: 0 0 4px; font-size: 26px; line-height: 1.25; }
-.tagline { margin: 6px 0 0; color: var(--muted); }
-.card {
-  background: var(--card);
-  border: 1px solid var(--line);
-  border-radius: 12px;
-  padding: 20px 22px;
-  margin: 18px 0;
-}
-.card h2 { margin: 0 0 10px; font-size: 17px; }
-.card p { margin: 8px 0; }
-ol { margin: 8px 0; padding-left: 22px; }
-pre {
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  padding: 12px 14px;
-  overflow-x: auto;
-  margin: 10px 0;
-}
-code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 13.5px; }
-p code { background: var(--code-bg); border-radius: 4px; padding: 1px 5px; }
-a { color: var(--accent); }
-.muted { color: var(--muted); }
-.badge {
-  display: inline-block;
-  background: var(--code-bg);
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  padding: 1px 10px;
-  font-size: 12px;
-  color: var(--muted);
-}
-footer { margin-top: 28px; color: var(--muted); font-size: 13px; }
-</style>
+<title>DINHDUY/dsh-board-games — play in the browser</title>
+<meta name="description" content="Board games from the dsh-board-games DeepSeek Harness plugin workspace, running fully in the browser.">
+<link rel="icon" href="plugins/@local/chess-lite/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="app/styles.css">
+<script src="vendor/react.js"></script>
+<script src="vendor/react-dom.js"></script>
+<script src="app/loader.js"></script>
 </head>
 <body>
-<main>
-<h1>DINHDUY/dsh-board-games</h1>
-<p class="tagline">Board games</p>
-<section class="card">
-<h2>DeepSeek Harness plugin workspace</h2>
-<p>This repository is an official pnpm workspace of DeepSeek Harness plugin bundles. Every folder under <code>plugins/</code> is one installable plugin.</p>
-</section>
-<section class="card">
-<h2>Install a plugin with DeepSeek Harness</h2>
-<ol>
-<li>Open DeepSeek Harness and go to <strong>Plugins</strong> (the Plugin Manager).</li>
-<li>Choose <strong>Add plugin</strong> and paste the install spec shown under each plugin below — the repository URL with its <code>#path:</code> subdirectory.</li>
-</ol>
-<p class="muted">The repository itself: <a href="https://github.com/DINHDUY/dsh-board-games" target="_blank" rel="noopener">https://github.com/DINHDUY/dsh-board-games</a></p>
-</section>
-<section class="card">
-<h2>@local/chess-lite <span class="muted">v1.0.0</span></h2>
-<p><span class="badge">Web panel</span></p>
+<div id="app">
+<header>
+<h1>DSH Board Games</h1>
+<span class="tagline">Chess Lite &amp; Xiangqi — running fully in the browser, built on the Cordis plugin framework</span>
+<a href="https://github.com/DINHDUY/dsh-board-games" target="_blank" rel="noopener">Repository ↗</a>
+</header>
+<nav id="nav" aria-label="Games"></nav>
+<main id="main"></main>
+</div>
+<div id="status" role="status">Loading games…</div>
 
-<p class="muted">Workspace directory: <code>plugins/chess-lite/</code></p>
-<p>Install spec:</p>
-<pre><code>github:DINHDUY/dsh-board-games#path:/plugins/chess-lite</code></pre>
+<!-- Plugin bundles: verbatim copies of plugins/*, mirrored by docs/sync.mjs. -->
+<script src="plugins/@local/chess-lite/client.js"></script>
+<script src="plugins/xiangqi/client.js"></script>
 
-<p><a href="https://github.com/DINHDUY/dsh-board-games/tree/main/plugins/chess-lite" target="_blank" rel="noopener">Browse the source ↗</a></p>
-</section>
-<section class="card">
-<h2>@local/xiangqi <span class="muted">v1.0.0</span></h2>
-<p><span class="badge">Web panel</span></p>
-
-<p class="muted">Workspace directory: <code>plugins/xiangqi/</code></p>
-<p>Install spec:</p>
-<pre><code>github:DINHDUY/dsh-board-games#path:/plugins/xiangqi</code></pre>
-
-<p><a href="https://github.com/DINHDUY/dsh-board-games/tree/main/plugins/xiangqi" target="_blank" rel="noopener">Browse the source ↗</a></p>
-</section>
-<footer>Published with the DeepSeek Harness plugin-publisher-v2 plugin. The first Pages build can take a few minutes.</footer>
-</main>
+<script type="module" src="app/main.js"></script>
 </body>
 </html>
