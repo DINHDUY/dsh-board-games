@@ -12,6 +12,7 @@
 // served directly by GitHub Pages because sync.mjs mirrors them to the exact
 // document-relative path the client resolves against (document.baseURI).
 import { Context } from '../vendor/cordis.js';
+import { applyDefaultMode } from './defaults.js';
 
 const React = window.React;
 const ReactDOM = window.ReactDOM;
@@ -103,6 +104,7 @@ function createSlotsService() {
     mainRoot = ReactDOM.createRoot(main);
     const props = typeof e.spec.inject === 'function' ? e.spec.inject() : {};
     mainRoot.render(React.createElement(e.Component, props));
+    applyDefaultMode(entryId(e.spec), main);
   }
 
   function activate(id) {
