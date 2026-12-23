@@ -23,10 +23,45 @@
 </div>
 <div id="status" role="status">Loading games…</div>
 
-<!-- Plugin bundles: verbatim copies of plugins/*, mirrored by docs/sync.mjs. -->
-<script src="plugins/@local/chess-lite/client.js"></script>
-<script src="plugins/xiangqi/client.js"></script>
-
 <script type="module" src="app/main.js"></script>
+<script>
+// Bundle bootstrap: mirrors of plugins/* (written by docs/sync.mjs) are
+// listed in plugins/list.json; inject every bundle in order, then signal the
+// host runtime that no more modules will arrive. New games under plugins/
+// appear here automatically — no edit to this file needed.
+fetch('plugins/list.json')
+  .then(function (r) {
+    if (!r.ok) throw new Error('plugins/list.json not found (run node docs/sync.mjs)');
+    return r.json();
+  })
+  .then(function (items) {
+    // async=false keeps execution in insertion order; finish() waits for
+    // every script to settle so no module registers after the host boots.
+    return Promise.all(
+      items.map(function (item) {
+        return new Promise(function (done) {
+          const script = document.createElement('script');
+          script.src = item.client;
+          script.async = false;
+          script.dataset.plugin = item.id;
+          script.onload = done;
+          script.onerror = function () {
+            console.error('[host] failed to load bundle', item.id, item.client);
+            done();
+          };
+          document.body.appendChild(script);
+        });
+      }),
+    );
+  })
+  .catch(function (err) {
+    var status = document.getElementById('status');
+    status.textContent = 'Could not load game bundles: ' + err.message;
+    console.error(err);
+  })
+  .finally(function () {
+    window.__ModuleLoader__.finish();
+  });
+</script>
 </body>
 </html>

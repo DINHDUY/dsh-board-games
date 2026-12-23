@@ -10,6 +10,9 @@
   var pending = [];
   var drained = false;
   var drainCb = null;
+  var ready = false;
+
+  var readyResolvers = [];
 
   window.__ModuleLoader__ = {
     load: function (entry) {
@@ -25,6 +28,19 @@
         all.push(entry);
       };
       return all;
+    },
+    /** Mark all plugin bundles as loaded (called after the bootstrap injects them). */
+    finish: function () {
+      ready = true;
+      for (var resolve of readyResolvers) resolve();
+      readyResolvers = [];
+    },
+    /** Promise resolving once finish() has been called (or already has). */
+    whenReady: function () {
+      if (ready) return Promise.resolve();
+      return new Promise(function (resolve) {
+        readyResolvers.push(resolve);
+      });
     },
   };
 })();

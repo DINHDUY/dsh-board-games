@@ -206,8 +206,13 @@ async function boot() {
   document.getElementById('status').hidden = true;
 }
 
-if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', boot);
-} else {
-  boot();
-}
+// The bootstrap (index.html) injects the plugin bundles listed in
+// plugins/list.json and then calls __ModuleLoader__.finish(); boot once they
+// have all registered.
+window.__ModuleLoader__.whenReady().then(() => {
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', boot);
+  } else {
+    boot();
+  }
+});
