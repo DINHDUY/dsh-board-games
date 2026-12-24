@@ -11,9 +11,7 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 1. Open DeepSeek Harness and go to **Plugins** (the Plugin Manager).
 2. Choose **Add plugin** and paste the plugin's install spec:
 
-   - **@local/chess-lite** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/chess-lite`
-   - **@local/go** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/go`
-   - **@local/xiangqi** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/xiangqi`
+   - **@local/dsh-plugin-p2p-relay** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/dsh-plugin-p2p-relay`
 
    The plain repository URL https://github.com/DINHDUY/dsh-board-games lists every plugin; the spec above selects one package inside the workspace.
 
@@ -21,60 +19,29 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 
 ## Plugins
 
-### @local/chess-lite v1.0.0
+### @local/dsh-plugin-p2p-relay v1.0.0
 
-- **Directory:** `plugins/chess-lite/`
+Zero-server, client-to-client WebRTC message exchange powered by Trystero (Nostr relays): a host p2p service, a window.dshP2P browser bridge, and a P2P Relay diagnostics/lobby panel.
+
+- **Directory:** `plugins/dsh-plugin-p2p-relay/`
 - **Type:** Web panel bundle (Host + Client)
-- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/chess-lite`
-
-### @local/go v1.0.0
-
-- **Directory:** `plugins/go/`
-- **Type:** Web panel bundle (Host + Client)
-- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/go`
-
-### @local/xiangqi v1.0.0
-
-- **Directory:** `plugins/xiangqi/`
-- **Type:** Web panel bundle (Host + Client)
-- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/xiangqi`
+- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/dsh-plugin-p2p-relay`
 
 ## Workspace layout
 
 - plugins/
-  - chess-lite/
+  - dsh-plugin-p2p-relay/
     - locale/
       - en.json
       - zh.json
     - public/
-      - stockfish/
-        - stockfish-19-lite-single.js
-        - stockfish-19-lite-single.wasm
+      - p2p-bridge.js
     - client.js
     - cordis.patch.yml
     - icon.svg
     - index.js
     - package.json
-  - go/
-    - locale/
-      - en.json
-      - zh.json
-    - client.js
-    - cordis.patch.yml
-    - icon.svg
-    - index.js
-    - package.json
-  - xiangqi/
-    - locale/
-      - en.json
-      - zh.json
-    - build.mjs
-    - client.js
-    - cordis.patch.yml
-    - icon.svg
-    - index.js
-    - package.json
-    - tsconfig.json
+    - README.md
 - .gitignore
 - LICENSE
 - pnpm-workspace.yaml
