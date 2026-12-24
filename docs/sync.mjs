@@ -18,6 +18,13 @@
 // The destination layout preserves the document-relative paths the plugin
 // clients resolve at runtime, e.g. chess-lite's Stockfish worker is looked up
 // at `plugins/@local/chess-lite/public/stockfish/...` relative to the page.
+//
+// Additionally, tools/dsh-plugin-p2p-relay is a developer-side bundle (no
+// panel on the games page), but the Go plugin's online mode imports its
+// bridge module at runtime, so public/ is mirrored VERBATIM into
+// docs/plugins/@local/dsh-plugin-p2p-relay/public/ — the same document-
+// relative path go/client.js resolves. The client half is NOT mirrored and
+// the bundle is NOT listed in list.json, so no P2P Relay panel appears.
 import { createHash } from 'node:crypto';
 import {
   cpSync,
@@ -39,6 +46,16 @@ const DEST = join(DOCS, 'plugins');
 
 const BROWSER_HALF_MARKER = '__ModuleLoader__.load';
 const OPTIONAL_ASSETS = ['icon.svg', 'public'];
+
+// Developer-side bundles whose public/ assets game plugins import at runtime
+// but which must NOT appear on the games page (no client, no list entry):
+// go/client.js fetches the P2P bridge at this document-relative path.
+const BRIDGE_ONLY_BUNDLES = [
+  {
+    destName: '@local/dsh-plugin-p2p-relay',
+    paths: ['public'],
+  },
+];
 
 function sha256(file) {
   return createHash('sha256').update(readFileSync(file)).digest('hex');
@@ -148,6 +165,26 @@ for (const bundle of bundles) {
   }
 }
 
+// Bridge-only bundles: mirror the listed paths even though the bundle is not
+// on the games page.
+for (const bundle of BRIDGE_ONLY_BUNDLES) {
+  for (const rel of bundle.paths) {
+    const sourceDir = join(
+      ROOT,
+      ['tools', bundle.destName.replace(/^@local\//, ''), rel].join('/'),
+    );
+    if (!existsSync(sourceDir)) continue; // optional assets may be absent
+    const targetDir = join(DEST, bundle.destName, rel);
+    if (statSync(sourceDir).isDirectory()) {
+      for (const file of listFiles(sourceDir)) {
+        record(file, join(targetDir, relative(sourceDir, file)));
+      }
+    } else {
+      record(sourceDir, targetDir);
+    }
+  }
+}
+
 if (check) {
   if (drifted.length) {
     console.error('docs/ plugin copies are out of sync with plugins/:');
@@ -157,7 +194,10 @@ if (check) {
   console.log('docs/ plugin copies match plugins/');
 } else {
   // Drop stale mirrors of bundles that no longer exist, then write metadata.
-  const keepDirs = new Set(bundles.map((b) => relative(DOCS, b.destDir)));
+  const keepDirs = new Set([
+    ...bundles.map((b) => relative(DOCS, b.destDir)),
+    ...BRIDGE_ONLY_BUNDLES.map((b) => relative(DOCS, join(DEST, b.destName))),
+  ]);
   if (existsSync(DEST)) {
     for (const entry of readdirSync(DEST, { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;

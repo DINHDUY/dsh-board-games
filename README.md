@@ -11,7 +11,7 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 1. Open DeepSeek Harness and go to **Plugins** (the Plugin Manager).
 2. Choose **Add plugin** and paste the plugin's install spec:
 
-   - **@local/dsh-plugin-p2p-relay** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/dsh-plugin-p2p-relay`
+   - **@local/dsh-plugin-p2p-relay** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/tools/dsh-plugin-p2p-relay`
 
    The plain repository URL https://github.com/DINHDUY/dsh-board-games lists every plugin; the spec above selects one package inside the workspace.
 
@@ -23,13 +23,13 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 
 Zero-server, client-to-client WebRTC message exchange powered by Trystero (Nostr relays): a host p2p service, a window.dshP2P browser bridge, and a P2P Relay diagnostics/lobby panel.
 
-- **Directory:** `plugins/dsh-plugin-p2p-relay/`
+- **Directory:** `tools/dsh-plugin-p2p-relay/`
 - **Type:** Web panel bundle (Host + Client)
-- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/dsh-plugin-p2p-relay`
+- **Install:** `github:DINHDUY/dsh-board-games#path:/tools/dsh-plugin-p2p-relay`
 
 ## Workspace layout
 
-- plugins/
+- tools/
   - dsh-plugin-p2p-relay/
     - locale/
       - en.json
@@ -49,7 +49,7 @@ Zero-server, client-to-client WebRTC message exchange powered by Trystero (Nostr
 
 ## Working on this workspace
 
-The repository is an official pnpm workspace: run `pnpm install` at the root to link every `plugins/*` package, and `pnpm -C plugins/<name> …` to work on one bundle.
+The repository is an official pnpm workspace: run `pnpm install` at the root to link every `plugins/*` and `tools/*` package, and `pnpm -C <workspace>/<name> …` to work on one bundle.
 
 ## License
 

@@ -22,7 +22,13 @@ window.__ModuleLoader__.load({
 
     const NS = 'p2p-relay.panel';
     const PANEL_ID = 'p2p-relay';
-    const BRIDGE_URL = '/plugins/@local/dsh-plugin-p2p-relay/public/p2p-bridge.js';
+    // Document-relative so the import works at the domain root (Harness web
+    // UI) and on subpath hosts (GitHub Pages sites), where a leading-slash
+    // absolute path would escape the site and 404.
+    const BRIDGE_URL = new URL(
+      'plugins/@local/dsh-plugin-p2p-relay/public/p2p-bridge.js',
+      document.baseURI,
+    ).href;
     const SYNC_PATH = '/api/p2p-relay.sync';
     // Default test channel namespace (<= 12 bytes, per the bridge contract).
     const TEST_NAMESPACE = 'msg';

@@ -1,6 +1,8 @@
 # Official pnpm workspace for this DeepSeek Harness plugin repository.
-# Every folder under plugins/ is an independent DSH bundle package: it
-# carries its own package.json (declaring "dsh": { "bundle": { "patch": ... } }),
-# its cordis.patch.yml, and its sources.
+# Every folder under plugins/ (game bundles) and tools/ (developer
+# tooling bundles) is an independent DSH bundle package: it carries its own
+# package.json (declaring "dsh": { "bundle": { "patch": ... } }), its
+# cordis.patch.yml, and its sources.
 packages:
   - 'plugins/*'
+  - 'tools/*'
