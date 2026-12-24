@@ -1,7 +1,10 @@
 // Chess Lite — a client panel plugin: a simplified chess game presented as
-// a native Harness Web UI panel. Two opponent modes: local pass-and-play,
-// or the Stockfish 19 lite-single WASM engine running in a Web Worker
-// (adjustable Elo, play as White or Black). Everything (game loop, rules,
+// a native Harness Web UI panel. Three opponent modes: local pass-and-play,
+// the Stockfish 19 lite-single WASM engine running in a Web Worker
+// (adjustable Elo, play as White or Black), or remote play against another
+// human over the P2P Relay bridge (shared room id + password; moves, undo
+// and restarts sync peer-to-peer over WebRTC data channels). Everything
+// (game loop, rules,
 // engine wrapper, rendering, input) runs in the browser on a Canvas 2D
 // surface; the host side of this bundle serves the engine's static .js/.wasm
 // assets. A right-side panel lists every played move in SAN with optional
@@ -33,6 +36,18 @@ window.__ModuleLoader__.load({
         opponent: 'Opponent',
         modeLocal: 'Local',
         modeEngine: 'Stockfish',
+        modeOnline: 'Online',
+        onlineRoom: 'Room',
+        onlinePassword: 'Password',
+        onlineConnect: 'Connect',
+        onlineDisconnect: 'Disconnect',
+        onlineConnecting: 'Connecting…',
+        onlineWaiting: 'Waiting for opponent…',
+        onlinePlayAsWhite: 'You play White',
+        onlinePlayAsBlack: 'You play Black',
+        onlinePeerLeft: 'Opponent left the room',
+        onlineError: 'Connection failed',
+        opponentWins: 'Opponent wins',
         playAs: 'Play as',
         colorWhite: 'White',
         colorBlack: 'Black',
@@ -75,6 +90,18 @@ window.__ModuleLoader__.load({
         opponent: '对手',
         modeLocal: '本地',
         modeEngine: 'Stockfish',
+        modeOnline: '联机',
+        onlineRoom: '房间',
+        onlinePassword: '密码',
+        onlineConnect: '连接',
+        onlineDisconnect: '断开',
+        onlineConnecting: '连接中…',
+        onlineWaiting: '等待对手…',
+        onlinePlayAsWhite: '你执白棋',
+        onlinePlayAsBlack: '你执黑棋',
+        onlinePeerLeft: '对手已离开房间',
+        onlineError: '连接失败',
+        opponentWins: '对手获胜',
         playAs: '执棋',
         colorWhite: '白方',
         colorBlack: '黑方',
@@ -929,6 +956,96 @@ class StockfishLiteEngine {
       letterSpacing: 0.3,
     };
 
+    // ------------------------------------------------------------------
+    // Futuristic robotic-terminal restyle of the Chess Lite panel. Rendered
+    // as a <style> element that exists only while the panel is mounted, and
+    // every rule is scoped under [data-cl-terminal] (the panel root), so no
+    // other game or plugin is touched. The data-cl-* attributes used as
+    // selectors are style-only markers; no game logic depends on them.
+    // The board is a <canvas>, so its pixels and pieces are untouched by
+    // CSS; the move list keeps its own inline monospace stack.
+    // ------------------------------------------------------------------
+    const CL_TERMINAL_CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,200..800&family=Space+Mono:wght@400;700&display=swap');
+
+[data-cl-terminal] {
+  --cl-mono: 'Space Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --cl-disp: 'Bricolage Grotesque', 'Inter', var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif);
+  --cl-edge: var(--dsw-alias-border-l1);
+  font-family: var(--cl-disp);
+  background:
+    repeating-linear-gradient(0deg, transparent 0 23px, color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, transparent) 23px 24px),
+    repeating-linear-gradient(90deg, transparent 0 23px, color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, transparent) 23px 24px),
+    var(--dsw-alias-bg-base);
+  border: 1px solid var(--dsw-alias-border-l1);
+  box-sizing: border-box;
+}
+
+/* Buttons: Local / Stockfish / Online opponent modes, Analyze, Play as
+   (White/Black), Undo and New game. Uppercase 11.5px bold Space Mono with
+   8px cuts at top-left and bottom-right; the cut diagonals get an edge
+   stroke (straight edges keep their 1px border). Selected buttons take the
+   brand color. */
+[data-cl-terminal] [data-cl-act] {
+  font-family: var(--cl-mono) !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.5px !important;
+  color: var(--dsw-alias-label-primary) !important;
+  border-radius: 0 !important;
+  border: 1px solid var(--cl-edge) !important;
+  background-color: var(--dsw-alias-bg-layer-2) !important;
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+  background-origin: border-box !important;
+  background-repeat: no-repeat, no-repeat !important;
+  background-position: top left, bottom right !important;
+  background-size: 8px 8px, 8px 8px !important;
+  background-image:
+    linear-gradient(135deg, transparent calc(50% - 1px), var(--cl-edge) calc(50% - 1px), var(--cl-edge) calc(50% + 1px), transparent calc(50% + 1px)),
+    linear-gradient(135deg, transparent calc(50% - 1px), var(--cl-edge) calc(50% - 1px), var(--cl-edge) calc(50% + 1px), transparent calc(50% + 1px)) !important;
+}
+
+[data-cl-terminal] [data-cl-act][data-cl-sel] {
+  --cl-edge: var(--dsw-alias-brand-primary);
+  border-color: var(--dsw-alias-brand-primary) !important;
+  background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--dsw-alias-bg-layer-2)) !important;
+}
+
+[data-cl-terminal] [data-cl-act]:hover:not(:disabled) {
+  --cl-edge: color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, var(--dsw-alias-border-l1));
+  background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, var(--dsw-alias-bg-layer-2)) !important;
+}
+
+/* Labels: 10.5px uppercase notched tags with a 3px brand-color left bar.
+   Only hooked labels (Opponent, Play as, Strength, Moves) match; the
+   instruction sentence carries no hook and stays untagged. */
+[data-cl-terminal] [data-cl-tag] {
+  display: inline-flex !important;
+  align-items: center !important;
+  align-self: flex-start !important;
+  font-family: var(--cl-mono) !important;
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.9px !important;
+  line-height: 1.5 !important;
+  color: var(--dsw-alias-label-secondary) !important;
+  padding: 3px 10px !important;
+  border-left: 3px solid var(--dsw-alias-brand-primary) !important;
+  border-radius: 0 !important;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 75%, transparent) !important;
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+}
+
+/* Keyboard focus: inset 2px outline. */
+[data-cl-terminal] button:focus-visible,
+[data-cl-terminal] input:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary) !important;
+  outline-offset: -2px !important;
+}
+`;
+
     // The host half serves public/ document-relatively, like every other
     // plugin route; resolve against the document base so the worker URL
     // always matches the page origin.
@@ -1119,8 +1236,10 @@ class StockfishLiteEngine {
         frame: 0,
         board: startBoard(),
         phase: 'white', // side to move: 'white' | 'black'
-        mode: 'local', // 'local' (pass-and-play) | 'engine' (vs Stockfish)
+        mode: 'local', // 'local' (pass-and-play) | 'engine' (vs Stockfish) | 'online' (vs a remote human)
         playerColor: 'w', // color the human plays in engine mode
+        onlineColor: null, // 'w' | 'b' assigned by the seat lottery in online mode
+        net: null, // live P2P Relay session ({room, channel, status, …} or null)
         elo: 1800, // Stockfish rating target (UI range 1350..3190)
         sel: null, // {x, y} selected piece
         legal: [], // legal destination moves for the selected piece
@@ -1143,6 +1262,9 @@ class StockfishLiteEngine {
     // The phase name the human is responsible for right now.
     function humanPhase(g) {
       if (g.mode === 'local') return g.phase;
+      if (g.mode === 'online') {
+        return g.onlineColor === 'b' ? 'black' : 'white';
+      }
       return g.playerColor === 'w' ? 'white' : 'black';
     }
 
@@ -1153,7 +1275,12 @@ class StockfishLiteEngine {
 
     // True when a human may interact with the board right now.
     function humanCanMove(g) {
-      return g.state === 'playing' && !g.anim && g.phase === humanPhase(g);
+      if (g.state !== 'playing' || g.anim) return false;
+      if (g.mode === 'online') {
+        // Until the seat handshake assigns a color there is no "my" side.
+        return g.onlineColor !== null && g.phase === humanPhase(g);
+      }
+      return g.phase === humanPhase(g);
     }
 
     function startGame(g) {
@@ -1243,9 +1370,11 @@ class StockfishLiteEngine {
      * true (queen), or a promotion piece character; optional `rook`
      * {fx, fy, tx, ty} carries the rook's slide for castling, and `ep`
      * marks an en passant capture. Castling rights are updated from the
-     * pre-move board and snapshotted for undo.
+     * pre-move board and snapshotted for undo. `broadcast` (online mode
+     * only) relays the move to the remote peer; remote replays pass
+     * `false` so they are never echoed back.
      */
-    function commitMove(g, m) {
+    function commitMove(g, m, broadcast = true) {
       const pre = snapshot(g);
       g.history.push(pre);
       if (g.history.length > 512) g.history.shift();
@@ -1313,12 +1442,36 @@ class StockfishLiteEngine {
         rec.san = baseSan + (oppInCheck ? '#' : '');
         g.moves.push(rec);
         g.pendingAnalyze = true;
+        broadcastMove(g, m, broadcast);
         return;
       }
       g.phase = opp;
       rec.san = baseSan + (oppInCheck ? '+' : '');
       g.moves.push(rec);
       g.pendingAnalyze = true;
+      broadcastMove(g, m, broadcast);
+    }
+
+    // Relay a locally committed move to the peer. Rook slides (castling)
+    // and en passant are reconstructed by the receiver from its own
+    // legal-move table — identical on both peers — so only the king's
+    // from/to squares and the promotion flag need to travel.
+    function broadcastMove(g, m, broadcast) {
+      if (!broadcast || g.mode !== 'online') return;
+      const net = g.net;
+      if (!net || !net.connected || !net.channel) return;
+      try {
+        net.channel.send({
+          t: 'move',
+          fx: m.fx,
+          fy: m.fy,
+          tx: m.tx,
+          ty: m.ty,
+          promo: Boolean(m.promo),
+        });
+      } catch {
+        // A dead data channel surfaces through onPeerLeave.
+      }
     }
 
     function update(g) {
@@ -1331,9 +1484,423 @@ class StockfishLiteEngine {
           g.engineCtl.tick();
         }
       } else if (g.pressed.start) {
-        startGame(g);
+        if (g.mode === 'online') {
+          // Online: a restart only makes sense (and only syncs) while a
+          // peer is seated.
+          if (g.net && g.net.connected) newGameOnline(g);
+        } else {
+          startGame(g);
+        }
       }
       g.pressed.start = false;
+    }
+
+    // ------------------------------------------------------------------
+    // Online (remote) play over the P2P Relay bridge.
+    // ------------------------------------------------------------------
+    // Chess Lite can hand the board to a second human through the
+    // dsh-plugin-p2p-relay bridge (the `window.dshP2P` global, or its ES
+    // module when the global has not loaded yet). Both peers join the same
+    // room id + password; seats are decided by a random lottery exchanged
+    // in `hello` messages (lower seat plays White), then every committed
+    // move is replayed verbatim on the far side. The rules engine is
+    // deterministic and identical on both peers, so replaying a legal move
+    // keeps the two boards in lockstep; an illegal or out-of-order message
+    // triggers a bounded full-state resync instead.
+
+    const ONLINE_APP_ID = 'dsh-chess-lite';
+    const ONLINE_NAMESPACE = 'chess'; // <= 12 bytes per the bridge contract
+    const BRIDGE_URL = '/plugins/@local/dsh-plugin-p2p-relay/public/p2p-bridge.js';
+    const IDLE_NET_VIEW = { status: 'idle', color: null, peerLeft: false, error: null };
+
+    // Resolve the bridge: prefer the global the relay plugin exposes, fall
+    // back to importing its module directly (which also registers the
+    // global), then re-check the global in case it loaded meanwhile.
+    async function loadOnlineBridge() {
+      if (typeof window !== 'undefined') {
+        if (window.dshP2P && typeof window.dshP2P.joinRoom === 'function') {
+          return window.dshP2P;
+        }
+        try {
+          const mod = await import(BRIDGE_URL);
+          const api = mod && mod.default ? mod.default : mod;
+          if (api && typeof api.joinRoom === 'function') return api;
+        } catch {
+          // Fall through to the global re-check below.
+        }
+        if (window.dshP2P && typeof window.dshP2P.joinRoom === 'function') {
+          return window.dshP2P;
+        }
+      }
+      throw new Error('P2P Relay bridge is unavailable — enable the dsh-plugin-p2p-relay bundle');
+    }
+
+    function onlineRandomSeat() {
+      return Math.floor(Math.random() * 0x7fffffff) + 1;
+    }
+
+    // True when the board accepts input in the current mode. Online play
+    // only becomes interactive once a seat has been assigned to a live peer.
+    function onlineReady(g) {
+      return g.mode !== 'online' || !!(g.net && g.net.connected);
+    }
+
+    function sendHello(g) {
+      const net = g.net;
+      if (!net || !net.channel) return;
+      try {
+        net.channel.send({ t: 'hello', seat: net.mySeat });
+      } catch {
+        // A dead data channel surfaces through onPeerLeave; nothing else to do.
+      }
+    }
+
+    // Pop `n` plies (undo snapshots + move records) off the game.
+    function popPlies(g, n) {
+      let popped = 0;
+      for (let i = 0; i < n && g.history.length > 0; i++) {
+        restore(g, g.history.pop());
+        g.moves.pop();
+        popped++;
+      }
+      if (popped > 0) {
+        g.sel = null;
+        g.legal = [];
+        g.anim = null;
+        g.pendingAnalyze = true;
+      }
+      return popped;
+    }
+
+    // Undo in online mode: always rewind to the requester's turn — two
+    // plies when the opponent just moved (taking back the last exchange),
+    // one ply right after our own move — and ask the peer to rewind the
+    // same amount so both sides stay in lockstep.
+    function undoOnline(g) {
+      const net = g.net;
+      if (g.state === 'menu' || g.history.length === 0) return;
+      if (!net || !net.connected) {
+        undo(g);
+        return;
+      }
+      const myPhase = g.onlineColor === 'w' ? 'white' : 'black';
+      const wanted = g.phase === myPhase ? 2 : 1;
+      const n = Math.min(wanted, g.history.length);
+      popPlies(g, n);
+      try {
+        net.channel.send({ t: 'undo', plies: n });
+      } catch {
+        // Peer gone; the local rewind still stands.
+      }
+    }
+
+    // Restart in online mode: reset locally and ask the peer to do the
+    // same. Seats (colors) persist for the whole room session.
+    function newGameOnline(g) {
+      startGame(g);
+      const net = g.net;
+      if (net && net.channel) {
+        try {
+          net.channel.send({ t: 'newGame' });
+        } catch {
+          // Peer gone; the local restart still stands.
+        }
+      }
+    }
+
+    // Full-state snapshot for resync (board, clocks, move log). Undo
+    // history cannot be reconstructed from a snapshot, so it is dropped.
+    function serializeState(g) {
+      return {
+        board: g.board.slice(),
+        phase: g.phase,
+        state: g.state,
+        outcome: g.outcome,
+        lastMove: g.lastMove ? { ...g.lastMove } : null,
+        halfmove: g.halfmove,
+        fullmove: g.fullmove,
+        castling: g.castling ? { ...g.castling } : null,
+        moves: g.moves.map((rec) => ({ ...rec })),
+      };
+    }
+
+    function applyState(g, s) {
+      if (!s || !Array.isArray(s.board) || s.board.length !== N * N) return;
+      g.board = s.board.slice();
+      g.phase = s.phase === 'black' ? 'black' : 'white';
+      g.state =
+        s.state === 'over' ? 'over' : s.state === 'menu' ? 'menu' : 'playing';
+      g.outcome =
+        s.outcome === 'whiteWon' || s.outcome === 'blackWon' || s.outcome === 'draw'
+          ? s.outcome
+          : null;
+      g.lastMove =
+        s.lastMove && typeof s.lastMove === 'object' ? { ...s.lastMove } : null;
+      g.halfmove = Number.isFinite(s.halfmove) ? s.halfmove : 0;
+      g.fullmove = Number.isFinite(s.fullmove) ? s.fullmove : 1;
+      g.castling =
+        s.castling && typeof s.castling === 'object'
+          ? { ...s.castling }
+          : { wk: true, wq: true, bk: true, bq: true };
+      g.moves = Array.isArray(s.moves)
+        ? s.moves
+            .filter((r) => r && typeof r.san === 'string')
+            .map((r) => ({ ...r }))
+        : [];
+      g.history = []; // not reconstructible from a snapshot; undo until a new game
+      g.sel = null;
+      g.legal = [];
+      g.anim = null;
+      g.pendingAnalyze = true;
+    }
+
+    // Ask the peer for a full-state snapshot, at most once every 5s so a
+    // disagreement cannot turn into a message storm.
+    function requestSync(g) {
+      const net = g.net;
+      if (!net || !net.channel) return;
+      const now = Date.now();
+      if (now - net.lastSyncReq < 5000) return;
+      net.lastSyncReq = now;
+      try {
+        net.channel.send({ t: 'syncReq' });
+      } catch {
+        // Peer gone.
+      }
+    }
+
+    // Replay one opponent move. The move must be legal for the side to move
+    // (which must be the peer); anything else means the boards diverged and
+    // a resync is requested. Castling rook slides and en passant are
+    // reconstructed from the local legal-move table, which is identical on
+    // both peers.
+    function applyRemoteMove(g, msg) {
+      const net = g.net;
+      if (!net || g.mode !== 'online' || g.state !== 'playing' || g.anim) return;
+      if (g.onlineColor === null) return;
+      const side = g.phase === 'white' ? 'w' : 'b';
+      if (side === g.onlineColor) return; // our own ply echoed back; ignore
+      const fx = msg.fx;
+      const fy = msg.fy;
+      const tx = msg.tx;
+      const ty = msg.ty;
+      const valid = (v) => Number.isInteger(v) && v >= 0 && v < N;
+      if (!valid(fx) || !valid(fy) || !valid(tx) || !valid(ty)) {
+        requestSync(g);
+        return;
+      }
+      const cand = legalMoves(g.board, side, g.castling).find(
+        (mv) =>
+          mv.fx === fx &&
+          mv.fy === fy &&
+          mv.tx === tx &&
+          mv.ty === ty &&
+          Boolean(mv.promo) === Boolean(msg.promo),
+      );
+      if (!cand) {
+        requestSync(g);
+        return;
+      }
+      commitMove(g, cand, false);
+    }
+
+    // Handle one decoded bridge message. `notify` re-syncs the React view.
+    function handleOnlineMessage(g, msg, meta, notify) {
+      const net = g.net;
+      if (!net || !msg || typeof msg !== 'object') return;
+      switch (msg.t) {
+        case 'hello': {
+          net.peerLeft = false;
+          if (typeof msg.seat === 'number') net.peerSeat = msg.seat;
+          if (
+            net.myColor === null &&
+            net.mySeat !== null &&
+            net.peerSeat !== null
+          ) {
+            if (net.mySeat === net.peerSeat) {
+              // Tie: reroll locally, ask the peer to do the same, and
+              // announce the new seat so both sides end up comparing the
+              // same pair of numbers.
+              net.mySeat = onlineRandomSeat();
+              try {
+                net.channel.send({ t: 'reroll' });
+              } catch {
+                // Peer gone.
+              }
+              sendHello(g);
+            } else {
+              net.myColor = net.mySeat < net.peerSeat ? 'w' : 'b';
+              g.onlineColor = net.myColor;
+              net.connected = true;
+              net.status = 'connected';
+              startGame(g); // seats decided: deal the first game
+            }
+          }
+          // Answer a hello we may have missed (simultaneous joins). Only
+          // the first hello per peer triggers an answer, so the exchange
+          // always terminates.
+          if (!net.helloExchanged) {
+            net.helloExchanged = true;
+            sendHello(g);
+          }
+          if (notify) notify();
+          break;
+        }
+        case 'reroll': {
+          if (net.myColor === null) {
+            net.mySeat = onlineRandomSeat();
+            sendHello(g);
+          }
+          break;
+        }
+        case 'move': {
+          applyRemoteMove(g, msg);
+          break;
+        }
+        case 'undo': {
+          popPlies(g, Number(msg.plies) > 0 ? Math.floor(Number(msg.plies)) : 1);
+          break;
+        }
+        case 'newGame': {
+          startGame(g);
+          break;
+        }
+        case 'syncReq': {
+          if (net.channel) {
+            try {
+              net.channel.send({ t: 'sync', state: serializeState(g) });
+            } catch {
+              // Peer gone.
+            }
+          }
+          break;
+        }
+        case 'sync': {
+          // Only the side that requested a snapshot applies it, and only
+          // shortly after asking — everyone else ignores stray snapshots.
+          if (Date.now() - net.lastSyncReq < 15000) {
+            applyState(g, msg.state);
+            if (notify) notify();
+          }
+          break;
+        }
+        default:
+          break;
+      }
+    }
+
+    // Join (or create) a room and wire the message plumbing. Failures land
+    // on net.status 'error' with a message on net.error.
+    async function connectOnline(g, roomId, password, notify) {
+      await disconnectOnline(g);
+      g.onlineColor = null;
+      const net = {
+        roomId,
+        status: 'joining',
+        mySeat: onlineRandomSeat(),
+        myColor: null,
+        peerSeat: null,
+        peerLeft: false,
+        connected: false,
+        helloExchanged: false,
+        lastSyncReq: 0,
+        error: null,
+        room: null,
+        bridge: null,
+        channel: null,
+        unsub: [],
+      };
+      g.net = net;
+      if (notify) notify();
+      try {
+        const bridge = await loadOnlineBridge();
+        if (g.net !== net) return; // superseded by a newer attempt
+        const room = await bridge.joinRoom({
+          appId: ONLINE_APP_ID,
+          roomId,
+          password: password || undefined,
+          maxUsers: 2,
+        });
+        if (g.net !== net) {
+          try {
+            await bridge.leaveRoom(room);
+          } catch {
+            // Best effort.
+          }
+          return;
+        }
+        net.room = room;
+        net.bridge = bridge;
+        net.channel = bridge.createChannel(room, ONLINE_NAMESPACE);
+        net.unsub.push(
+          net.channel.onReceive((msg, meta) => {
+            if (g.net !== net) return;
+            handleOnlineMessage(g, msg, meta, notify);
+          }),
+        );
+        net.unsub.push(
+          bridge.onPeerJoin(room, () => {
+            if (g.net !== net) return;
+            net.peerLeft = false;
+            net.helloExchanged = false;
+            if (!net.connected) net.status = 'waiting';
+            sendHello(g);
+            if (notify) notify();
+          }),
+        );
+        net.unsub.push(
+          bridge.onPeerLeave(room, () => {
+            if (g.net !== net) return;
+            net.peerLeft = true;
+            net.connected = false;
+            net.myColor = null;
+            net.peerSeat = null;
+            net.helloExchanged = false;
+            g.onlineColor = null;
+            net.status = 'waiting';
+            if (notify) notify();
+          }),
+        );
+        // Identity is not required for messaging; kick it off so the panel
+        // can show it later, but never block the session on it.
+        if (room.selfPromise) {
+          room.selfPromise.then(() => {
+            if (g.net === net && notify) notify();
+          });
+        }
+        net.status = 'waiting';
+        sendHello(g);
+        if (notify) notify();
+      } catch (err) {
+        if (g.net !== net) return;
+        net.status = 'error';
+        net.error = err instanceof Error ? err.message : String(err);
+        if (notify) notify();
+      }
+    }
+
+    // Tear the current session down (best effort, never throws).
+    async function disconnectOnline(g) {
+      const net = g.net;
+      g.net = null;
+      if (!net) return;
+      for (const un of net.unsub) {
+        try {
+          un();
+        } catch {
+          // Already gone.
+        }
+      }
+      net.unsub = [];
+      net.channel = null;
+      if (net.room) {
+        try {
+          if (net.bridge) await net.bridge.leaveRoom(net.room);
+          else if (typeof net.room.leave === 'function') await net.room.leave();
+        } catch {
+          // Best effort.
+        }
+      }
     }
 
     // ------------------------------------------------------------------
@@ -1521,7 +2088,12 @@ class StockfishLiteEngine {
       let turnText;
       if (g.mode === 'engine' && isEngineSide(g)) turnText = tk('stockfishTurn');
       else if (g.mode === 'engine') turnText = tk('yourTurn');
-      else turnText = white ? tk('whiteToMove') : tk('blackToMove');
+      else if (g.mode === 'online') {
+        turnText =
+          g.onlineColor !== null && g.phase === humanPhase(g)
+            ? tk('yourTurn')
+            : tk('onlineWaiting');
+      } else turnText = white ? tk('whiteToMove') : tk('blackToMove');
       ctx.fillStyle = white ? '#e8eaf0' : '#9fb3d1';
       ctx.fillText(turnText, 10, cy);
       const turnW = textWidth(ctx, turnText);
@@ -1604,6 +2176,17 @@ class StockfishLiteEngine {
         if (g.outcome === 'draw') {
           text = tk('draw');
           color = '#ffd23e';
+        } else if (g.mode === 'online') {
+          if (g.onlineColor === null) {
+            // Peer left after the game ended: neutral winner text.
+            text = g.outcome === 'whiteWon' ? tk('whiteWins') : tk('blackWins');
+            color = '#3ddc68';
+          } else {
+            const iWon =
+              g.outcome === (g.onlineColor === 'w' ? 'whiteWon' : 'blackWon');
+            text = iWon ? tk('youWin') : tk('opponentWins');
+            color = iWon ? '#3ddc68' : '#ff5560';
+          }
         } else if (g.mode === 'engine') {
           const playerWon =
             g.outcome === (g.playerColor === 'w' ? 'whiteWon' : 'blackWon');
@@ -1698,7 +2281,9 @@ class StockfishLiteEngine {
         appearance: 'none',
         border: `1px solid ${active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-border-l1)'}`,
         background: active ? 'var(--dsw-alias-brand-primary)' : 'var(--dsw-alias-bg-layer-2)',
-        color: active ? '#ffffff' : 'var(--dsw-alias-label-primary)',
+        color: active
+          ? 'var(--dsw-alias-label-primary-foreground)'
+          : 'var(--dsw-alias-label-primary)',
         borderRadius: 6,
         padding: touch ? '9px 12px' : '4px 10px',
         fontSize: touch ? 13 : 12,
@@ -1735,6 +2320,23 @@ class StockfishLiteEngine {
       // Collapsible sections of the stacked (mobile) layout.
       const [showSettings, setShowSettings] = useState(false);
       const [showMoves, setShowMoves] = useState(false);
+      // Online (P2P Relay) session mirrors, for rendering. The authoritative
+      // session lives on the game object as g.net; netNotifyRef copies it
+      // into React state whenever it changes.
+      const [roomInput, setRoomInput] = useState('');
+      const [passInput, setPassInput] = useState('');
+      const [netView, setNetView] = useState(IDLE_NET_VIEW);
+      const netNotifyRef = useRef(() => {});
+      netNotifyRef.current = () => {
+        const ref = gameRef.current;
+        const net = ref ? ref.g.net : null;
+        setNetView({
+          status: net ? net.status : 'idle',
+          color: net ? net.myColor : null,
+          peerLeft: net ? net.peerLeft : false,
+          error: net ? net.error : null,
+        });
+      };
       // Live zoom/pan view, in board units. Mutated during gestures — the
       // always-running rAF loop picks the changes up on the next frame —
       // so no React state changes mid-gesture; viewTick re-renders at
@@ -2052,28 +2654,34 @@ class StockfishLiteEngine {
           e.preventDefault();
           if (e.repeat && e.code !== 'ArrowUp' && e.code !== 'ArrowDown' &&
               e.code !== 'ArrowLeft' && e.code !== 'ArrowRight') return;
+          // Online mode is inert until a peer is seated.
+          if (!onlineReady(g)) return;
           if (g.state !== 'playing') {
             if (e.code === 'Enter' || e.code === 'Space') g.pressed.start = true;
             else if (e.code === 'KeyR') {
-              startGame(g);
+              if (g.mode === 'online') newGameOnline(g);
+              else startGame(g);
               setEvalInfo(null);
               setEngineError(null);
               resetView();
             } else if (e.code === 'KeyU') {
-              undo(g);
+              if (g.mode === 'online') undoOnline(g);
+              else undo(g);
               setEvalInfo(null);
             }
             return;
           }
           if (e.code === 'KeyR') {
-            startGame(g);
+            if (g.mode === 'online') newGameOnline(g);
+            else startGame(g);
             setEvalInfo(null);
             setEngineError(null);
             resetView();
             return;
           }
           if (e.code === 'KeyU') {
-            undo(g);
+            if (g.mode === 'online') undoOnline(g);
+            else undo(g);
             setEvalInfo(null);
             return;
           }
@@ -2104,6 +2712,8 @@ class StockfishLiteEngine {
         // lifting fingers never plays a move. Mouse clicks stay
         // immediate; only non-mouse pointers get the TAP_MS limit.
         const handleTap = (ev) => {
+          // Online mode is inert until a peer is seated.
+          if (!onlineReady(g)) return;
           // Menus/game-over: any tap starts or restarts (mirrors
           // Enter/Space/R on the keyboard).
           if (g.state !== 'playing') {
@@ -2399,6 +3009,8 @@ class StockfishLiteEngine {
           canvas.removeEventListener('pointerup', onPointerUp);
           canvas.removeEventListener('pointercancel', onPointerCancel);
           canvas.removeEventListener('wheel', onWheel);
+          // Never leak a live P2P session when the panel unmounts.
+          if (g.net) void disconnectOnline(g);
           // Never leak the engine workers when the panel unmounts.
           ctl.engine?.destroy();
           ctl.analysisEngine?.destroy();
@@ -2411,10 +3023,28 @@ class StockfishLiteEngine {
       const changeMode = (next) => {
         const ref = gameRef.current;
         if (!ref || ref.g.mode === next) return;
+        const prev = ref.g.mode;
         ref.g.mode = next;
         setMode(next);
         ref.ctl.cancel(); // side/mode switch: stop any running search
         setEvalInfo(null);
+        if (prev === 'online') {
+          // Leaving online play: tear the room session down.
+          void disconnectOnline(ref.g).then(() => {
+            if (gameRef.current) gameRef.current.g.onlineColor = null;
+            netNotifyRef.current();
+          });
+        }
+        if (next === 'online') {
+          // Online play needs a room session; park at the menu until the
+          // seat handshake deals the first game.
+          ref.g.net = null;
+          ref.g.onlineColor = null;
+          ref.g.state = 'menu';
+          ref.g.outcome = null;
+          setNetView(IDLE_NET_VIEW);
+          if (dev.stacked) setShowSettings(true);
+        }
         if (next === 'engine') {
           setEngineError(null);
           ref.ctl.ensureEngine(); // pre-warm the worker before the game starts
@@ -2461,17 +3091,37 @@ class StockfishLiteEngine {
       const doUndo = () => {
         const ref = gameRef.current;
         if (!ref) return;
-        undo(ref.g);
+        if (ref.g.mode === 'online') undoOnline(ref.g);
+        else undo(ref.g);
         setEvalInfo(null);
       };
 
       const doNewGame = () => {
         const ref = gameRef.current;
         if (!ref) return;
-        startGame(ref.g);
+        if (ref.g.mode === 'online') newGameOnline(ref.g);
+        else startGame(ref.g);
         setEvalInfo(null);
         setEngineError(null);
         resetView();
+      };
+
+      const doConnectOnline = () => {
+        const ref = gameRef.current;
+        const id = roomInput.trim();
+        if (!ref || !id) return;
+        void connectOnline(ref.g, id, passInput.trim(), () =>
+          netNotifyRef.current(),
+        );
+      };
+
+      const doDisconnectOnline = () => {
+        const ref = gameRef.current;
+        if (!ref) return;
+        void disconnectOnline(ref.g).then(() => {
+          if (gameRef.current) gameRef.current.g.onlineColor = null;
+          netNotifyRef.current();
+        });
       };
 
       // Evaluation readout: White-positive fraction for the bar, compact
@@ -2598,7 +3248,7 @@ class StockfishLiteEngine {
         [
           h(
             'span',
-            { key: 'l', style: { color: 'var(--dsw-alias-label-secondary)' } },
+            { key: 'l', 'data-cl-tag': '', style: { color: 'var(--dsw-alias-label-secondary)' } },
             t('opponent'),
           ),
           h('div', { key: 'b', style: { display: 'flex', gap: 4 } }, [
@@ -2607,6 +3257,8 @@ class StockfishLiteEngine {
               {
                 key: 'local',
                 type: 'button',
+                'data-cl-act': 'local',
+                'data-cl-sel': mode === 'local' ? '' : undefined,
                 'aria-pressed': mode === 'local',
                 onClick: () => changeMode('local'),
                 style: btnStyle(mode === 'local'),
@@ -2618,15 +3270,138 @@ class StockfishLiteEngine {
               {
                 key: 'engine',
                 type: 'button',
+                'data-cl-act': 'engine',
+                'data-cl-sel': mode === 'engine' ? '' : undefined,
                 'aria-pressed': mode === 'engine',
                 onClick: () => changeMode('engine'),
                 style: btnStyle(mode === 'engine'),
               },
               t('modeEngine'),
             ),
+            h(
+              'button',
+              {
+                key: 'online',
+                type: 'button',
+                'data-cl-act': 'online',
+                'data-cl-sel': mode === 'online' ? '' : undefined,
+                'aria-pressed': mode === 'online',
+                onClick: () => changeMode('online'),
+                style: btnStyle(mode === 'online'),
+              },
+              t('modeOnline'),
+            ),
           ]),
         ],
       );
+
+      // Online session controls: room id + password + connect/disconnect,
+      // with a live status line. Only rendered in online mode.
+      const onlineActive =
+        netView.status === 'joining' ||
+        netView.status === 'waiting' ||
+        netView.status === 'connected';
+      let onlineStatusText = null;
+      if (netView.status === 'joining') onlineStatusText = t('onlineConnecting');
+      else if (netView.status === 'waiting') {
+        onlineStatusText = netView.peerLeft
+          ? t('onlinePeerLeft')
+          : t('onlineWaiting');
+      } else if (netView.status === 'connected') {
+        onlineStatusText =
+          netView.color === 'b' ? t('onlinePlayAsBlack') : t('onlinePlayAsWhite');
+      } else if (netView.status === 'error') {
+        onlineStatusText = netView.error || t('onlineError');
+      }
+      const onlineInputStyle = {
+        padding: '3px 6px',
+        borderRadius: 4,
+        border: '1px solid var(--dsh-alias-border-l1)',
+        background: '#141b2c',
+        color: '#e8eaf0',
+        font: 'inherit',
+      };
+      const onlineRow =
+        mode === 'online'
+          ? h(
+              'div',
+              {
+                key: 'onlineRow',
+                style: {
+                  display: 'flex',
+                  alignItems: 'center',
+                  gap: 6,
+                  flexWrap: 'wrap',
+                },
+              },
+              [
+                h(
+                  'span',
+                  {
+                    key: 'rl',
+                    style: { color: 'var(--dsw-alias-label-secondary)' },
+                  },
+                  t('onlineRoom'),
+                ),
+                h('input', {
+                  key: 'roomId',
+                  type: 'text',
+                  value: roomInput,
+                  onChange: (e) => setRoomInput(e.target.value),
+                  placeholder: 'my-game',
+                  'aria-label': t('onlineRoom'),
+                  disabled: onlineActive,
+                  style: { ...onlineInputStyle, width: 110 },
+                }),
+                h(
+                  'span',
+                  {
+                    key: 'pl',
+                    style: { color: 'var(--dsw-alias-label-secondary)' },
+                  },
+                  t('onlinePassword'),
+                ),
+                h('input', {
+                  key: 'roomPass',
+                  type: 'password',
+                  value: passInput,
+                  onChange: (e) => setPassInput(e.target.value),
+                  'aria-label': t('onlinePassword'),
+                  disabled: onlineActive,
+                  style: { ...onlineInputStyle, width: 90 },
+                }),
+                h(
+                  'button',
+                  {
+                    key: 'connBtn',
+                    type: 'button',
+                    'data-cl-act': 'connect',
+                    'data-cl-sel': onlineActive ? '' : undefined,
+                    onClick: onlineActive ? doDisconnectOnline : doConnectOnline,
+                    disabled: !onlineActive && !roomInput.trim(),
+                    style: btnStyle(onlineActive),
+                  },
+                  onlineActive ? t('onlineDisconnect') : t('onlineConnect'),
+                ),
+                onlineStatusText
+                  ? h(
+                      'span',
+                      {
+                        key: 'status',
+                        style: {
+                          color:
+                            netView.status === 'error'
+                              ? 'var(--dsh-alias-state-warn-primary)'
+                              : 'var(--dsw-alias-label-secondary)',
+                          whiteSpace: 'nowrap',
+                        },
+                      },
+                      onlineStatusText,
+                    )
+                  : null,
+              ].filter(Boolean),
+            )
+          : null;
 
       const analyzeRow = h(
         'div',
@@ -2637,6 +3412,8 @@ class StockfishLiteEngine {
             {
               key: 'btn',
               type: 'button',
+              'data-cl-act': 'analyze',
+              'data-cl-sel': analyze ? '' : undefined,
               'aria-pressed': analyze,
               onClick: changeAnalyze,
               title: t('analyze'),
@@ -2694,7 +3471,7 @@ class StockfishLiteEngine {
               [
                 h(
                   'span',
-                  { key: 'l', style: { color: 'var(--dsw-alias-label-secondary)' } },
+                  { key: 'l', 'data-cl-tag': '', style: { color: 'var(--dsw-alias-label-secondary)' } },
                   t('playAs'),
                 ),
                 h('div', { key: 'b', style: { display: 'flex', gap: 4 } }, [
@@ -2703,6 +3480,8 @@ class StockfishLiteEngine {
                     {
                       key: 'w',
                       type: 'button',
+                      'data-cl-act': 'color-w',
+                      'data-cl-sel': playerColor === 'w' ? '' : undefined,
                       'aria-pressed': playerColor === 'w',
                       onClick: () => changeColor('w'),
                       style: btnStyle(playerColor === 'w'),
@@ -2714,6 +3493,8 @@ class StockfishLiteEngine {
                     {
                       key: 'b',
                       type: 'button',
+                      'data-cl-act': 'color-b',
+                      'data-cl-sel': playerColor === 'b' ? '' : undefined,
                       'aria-pressed': playerColor === 'b',
                       onClick: () => changeColor('b'),
                       style: btnStyle(playerColor === 'b'),
@@ -2733,7 +3514,7 @@ class StockfishLiteEngine {
               [
                 h(
                   'span',
-                  { key: 'l', style: { color: 'var(--dsw-alias-label-secondary)' } },
+                  { key: 'l', 'data-cl-tag': '', style: { color: 'var(--dsw-alias-label-secondary)' } },
                   t('strength'),
                 ),
                 h('input', {
@@ -2853,12 +3634,12 @@ class StockfishLiteEngine {
 
       const undoBtn = h(
         'button',
-        { key: 'undo', type: 'button', onClick: doUndo, style: btnStyle(false) },
+        { key: 'undo', type: 'button', 'data-cl-act': 'undo', onClick: doUndo, style: btnStyle(false) },
         t('undo'),
       );
       const newGameBtn = h(
         'button',
-        { key: 'newGame', type: 'button', onClick: doNewGame, style: btnStyle(false) },
+        { key: 'newGame', type: 'button', 'data-cl-act': 'new', onClick: doNewGame, style: btnStyle(false) },
         t('newGame'),
       );
 
@@ -3203,6 +3984,7 @@ class StockfishLiteEngine {
         },
         [
           opponentRow,
+          onlineRow,
           analyzeRow,
           playAsRow,
           eloRow,
@@ -3244,6 +4026,7 @@ class StockfishLiteEngine {
             'div',
             {
               key: 'movesHead',
+              'data-cl-tag': '',
               style: {
                 ...PANEL_HEADER_STYLE,
                 padding: '6px 10px 2px',
@@ -3361,7 +4144,7 @@ class StockfishLiteEngine {
                     gap: 12,
                   },
                 },
-                [opponentRow, analyzeRow, playAsRow, eloRow].filter(Boolean),
+                [opponentRow, onlineRow, analyzeRow, playAsRow, eloRow].filter(Boolean),
               )
             : null,
           toggleRow(
@@ -3415,6 +4198,7 @@ class StockfishLiteEngine {
         'div',
         {
           ref: dev.rootRef,
+          'data-cl-terminal': '',
           style: {
             display: 'flex',
             flexDirection: 'column',
@@ -3433,6 +4217,17 @@ class StockfishLiteEngine {
             'style',
             null,
             '@keyframes chess-lite-pulse { 0%, 100% { opacity: 0.25; } 50% { opacity: 1; } }',
+          ),
+          // Robotic-terminal restyle: exists only while this panel is
+          // mounted; every rule is scoped under [data-cl-terminal].
+          h(
+            'style',
+            {
+              key: 'terminalCss',
+              'data-plugin': '@local/chess-lite',
+              'data-plugin-css': 'chess-lite-terminal.css',
+            },
+            CL_TERMINAL_CSS,
           ),
           headerNode,
           ...(stacked ? [bodyNode] : [controlsRowNode, bodyNode]),
