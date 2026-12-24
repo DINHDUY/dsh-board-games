@@ -12,8 +12,8 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 2. Choose **Add plugin** and paste the plugin's install spec:
 
    - **@local/chess-lite** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/chess-lite`
-   - **@local/xiangqi** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/xiangqi`
    - **@local/go** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/go`
+   - **@local/xiangqi** v1.0.0 — `github:DINHDUY/dsh-board-games#path:/plugins/xiangqi`
 
    The plain repository URL https://github.com/DINHDUY/dsh-board-games lists every plugin; the spec above selects one package inside the workspace.
 
@@ -27,17 +27,17 @@ Each plugin installs from this repository with the repository URL plus a `#path:
 - **Type:** Web panel bundle (Host + Client)
 - **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/chess-lite`
 
-### @local/xiangqi v1.0.0
-
-- **Directory:** `plugins/xiangqi/`
-- **Type:** Web panel bundle (Host + Client)
-- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/xiangqi`
-
 ### @local/go v1.0.0
 
 - **Directory:** `plugins/go/`
 - **Type:** Web panel bundle (Host + Client)
 - **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/go`
+
+### @local/xiangqi v1.0.0
+
+- **Directory:** `plugins/xiangqi/`
+- **Type:** Web panel bundle (Host + Client)
+- **Install:** `github:DINHDUY/dsh-board-games#path:/plugins/xiangqi`
 
 ## Workspace layout
 
