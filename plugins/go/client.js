@@ -2,10 +2,12 @@
 // Web UI panel. Board sizes 9×9 / 13×13 / 19×19; full rules — captures,
 // suicide ban, positional superko, pass, and a scoring phase where dead
 // groups are marked by tapping before Chinese area scoring with komi 7.5 is
-// confirmed. Two opponent modes: local pass-and-play, or a built-in UCT/MCTS
+// confirmed. Three opponent modes: local pass-and-play, a built-in UCT/MCTS
 // engine (Easy/Normal/Hard) that time-slices its search on the main thread so
-// the panel stays responsive. Everything (rules, engine, scoring, SVG board
-// rendering, input) runs in the browser; there is no host or network side.
+// the panel stays responsive, or remote play against a second human through
+// the dsh-plugin-p2p-relay WebRTC bridge (same room id + password on both
+// sides). Everything else (rules, engine, scoring, SVG board rendering,
+// input) runs in the browser; the game itself has no host side.
 // Responsive layout: the panel auto-detects desktop vs. mobile (coarse
 // pointer, panel width) and switches between a side-panel layout and a
 // stacked touch layout with large controls. Touch input supports tap-to-
@@ -33,6 +35,17 @@ window.__ModuleLoader__.load({
         opponent: 'Opponent',
         local: 'Two players',
         engine: 'Computer',
+        online: 'Online',
+        onlineRoom: 'Room',
+        onlinePassword: 'Password',
+        onlineConnect: 'Connect',
+        onlineDisconnect: 'Disconnect',
+        onlineConnecting: 'Connecting…',
+        onlineWaiting: 'Waiting for opponent…',
+        onlinePlayAsBlack: 'You play Black',
+        onlinePlayAsWhite: 'You play White',
+        onlinePeerLeft: 'Opponent left the room',
+        onlineError: 'Connection failed',
         strength: 'Strength',
         easy: 'Easy',
         normal: 'Normal',
@@ -82,6 +95,17 @@ window.__ModuleLoader__.load({
         opponent: '对手',
         local: '本地双人',
         engine: '电脑',
+        online: '联机',
+        onlineRoom: '房间',
+        onlinePassword: '密码',
+        onlineConnect: '连接',
+        onlineDisconnect: '断开',
+        onlineConnecting: '连接中…',
+        onlineWaiting: '等待对手…',
+        onlinePlayAsBlack: '你执黑',
+        onlinePlayAsWhite: '你执白',
+        onlinePeerLeft: '对手已离开房间',
+        onlineError: '连接失败',
         strength: '棋力',
         easy: '简单',
         normal: '普通',
@@ -307,6 +331,13 @@ window.__ModuleLoader__.load({
         result: null, // {winner, margin|null, black?, white?, resign}
         cursor: { x: (N / 2) | 0, y: (N / 2) | 0 },
         keyboard: false,
+        // Online (remote) play over the P2P Relay bridge: the seated color
+        // (BLACK/WHITE, null until the seat lottery assigns one) and the
+        // live session object (see connectOnline). `mode` mirrors the UI's
+        // opponent mode so the factory-level guards can read it.
+        mode: 'local',
+        onlineColor: null,
+        net: null,
       };
     }
 
@@ -405,7 +436,7 @@ window.__ModuleLoader__.load({
       return { board: b, captured, key };
     }
 
-    function play(g, idx) {
+    function play(g, idx, broadcast = true) {
       if (g.phase !== 'playing') return false;
       const color = g.toPlay;
       const sim = simulate(g, idx, color);
@@ -429,10 +460,11 @@ window.__ModuleLoader__.load({
       g.passCount = 0;
       g.log.push({ color, idx });
       g.toPlay = 3 - color;
+      if (broadcast) sendOnlineMsg(g, { t: 'move', idx });
       return true;
     }
 
-    function passMove(g) {
+    function passMove(g, broadcast = true) {
       if (g.phase !== 'playing') return false;
       const color = g.toPlay;
       g.history.push({
@@ -450,10 +482,11 @@ window.__ModuleLoader__.load({
         g.phase = 'scoring';
         g.dead = new Set();
       }
+      if (broadcast) sendOnlineMsg(g, { t: 'move', pass: true });
       return true;
     }
 
-    function resignGame(g, color) {
+    function resignGame(g, color, broadcast = true) {
       if (g.phase !== 'playing') return false;
       g.history.push({
         type: 'resign',
@@ -465,6 +498,7 @@ window.__ModuleLoader__.load({
       g.log.push({ color, idx: RESIGN });
       g.result = { winner: 3 - color, margin: null, resign: true };
       g.phase = 'over';
+      if (broadcast) sendOnlineMsg(g, { t: 'resign' });
       return true;
     }
 
@@ -472,27 +506,493 @@ window.__ModuleLoader__.load({
     // the engine's reply as well). Works from playing/scoring/over states.
     function undoGame(g, humanColor, engineMode) {
       if (g.history.length === 0) return false;
-      const popOne = () => {
-        const e = g.history.pop();
-        if (e.type === 'move') {
-          g.board = e.boardBefore;
-          g.positions.delete(e.key);
-          g.captures[0] = e.capsBefore[0];
-          g.captures[1] = e.capsBefore[1];
-        }
-        g.lastMove = e.lastBefore;
-        g.passCount = e.passBefore;
-        g.log.length = e.logLen;
-        g.toPlay = e.color;
-      };
-      popOne();
+      popHistoryEntry(g);
       if (engineMode && g.history.length > 0 && g.toPlay !== humanColor) {
-        popOne();
+        popHistoryEntry(g);
       }
       g.phase = 'playing';
       g.result = null;
       g.dead = new Set();
       return true;
+    }
+
+    // Restores the game to the state before the newest history entry.
+    function popHistoryEntry(g) {
+      if (g.history.length === 0) return false;
+      const e = g.history.pop();
+      if (e.type === 'move') {
+        g.board = e.boardBefore;
+        g.positions.delete(e.key);
+        g.captures[0] = e.capsBefore[0];
+        g.captures[1] = e.capsBefore[1];
+      }
+      g.lastMove = e.lastBefore;
+      g.passCount = e.passBefore;
+      g.log.length = e.logLen;
+      g.toPlay = e.color;
+      return true;
+    }
+
+    // ------------------------------------------------------------------
+    // Online (remote) play over the P2P Relay bridge.
+    // ------------------------------------------------------------------
+    // Go can hand the board to a second human through the
+    // dsh-plugin-p2p-relay bridge (the `window.dshP2P` global, or its ES
+    // module when the global has not loaded yet). Both peers join the same
+    // room id + password; seats are decided by a random lottery exchanged
+    // in `hello` messages (lower seat plays Black and therefore moves
+    // first), then every stone, pass, resignation and scoring decision is
+    // replayed verbatim on the far side. The rules engine is deterministic
+    // and identical on both peers, so replaying a legal move keeps the two
+    // boards in lockstep; an illegal or out-of-order message triggers a
+    // bounded full-state resync instead.
+
+    const ONLINE_APP_ID = 'dsh-go';
+    const ONLINE_NAMESPACE = 'go'; // <= 12 bytes per the bridge contract
+    const BRIDGE_URL = '/plugins/@local/dsh-plugin-p2p-relay/public/p2p-bridge.js';
+    const IDLE_NET_VIEW = { status: 'idle', peerLeft: false, error: null };
+
+    // Resolve the bridge: prefer the global the relay plugin exposes, fall
+    // back to importing its module directly (which also registers the
+    // global), then re-check the global in case it loaded meanwhile.
+    async function loadOnlineBridge() {
+      if (typeof window !== 'undefined') {
+        if (window.dshP2P && typeof window.dshP2P.joinRoom === 'function') {
+          return window.dshP2P;
+        }
+        try {
+          const mod = await import(BRIDGE_URL);
+          const api = mod && mod.default ? mod.default : mod;
+          if (api && typeof api.joinRoom === 'function') return api;
+        } catch {
+          // Fall through to the global re-check below.
+        }
+        if (window.dshP2P && typeof window.dshP2P.joinRoom === 'function') {
+          return window.dshP2P;
+        }
+      }
+      throw new Error('P2P Relay bridge is unavailable — enable the dsh-plugin-p2p-relay bundle');
+    }
+
+    function onlineRandomSeat() {
+      return Math.floor(Math.random() * 0x7fffffff) + 1;
+    }
+
+    // True when the board accepts input in the current mode. Online play
+    // only becomes interactive once a seat has been assigned to a live peer.
+    function onlineReady(g) {
+      return g.mode !== 'online' || !!(g.net && g.net.connected);
+    }
+
+    // Send one protocol message to the peer. A no-op (false) unless an
+    // online session is actually connected.
+    function sendOnlineMsg(g, msg) {
+      if (!onlineReady(g)) return false;
+      const net = g.net;
+      if (!net || !net.connected || !net.channel) return false;
+      try {
+        net.channel.send(msg);
+        return true;
+      } catch {
+        // A dead data channel surfaces through onPeerLeave.
+        return false;
+      }
+    }
+
+    // The seat handshake runs before `connected` is set, so hello/reroll/
+    // sync messages go through the raw channel rather than sendOnlineMsg.
+    function sendHello(g) {
+      const net = g.net;
+      if (!net || !net.channel) return;
+      try {
+        net.channel.send({ t: 'hello', seat: net.mySeat });
+      } catch {
+        // A dead data channel surfaces through onPeerLeave; nothing else to do.
+      }
+    }
+
+    // Reset the board in place (same size, same room session): used for
+    // online restarts and for dealing the first game once seats are decided.
+    function resetGame(g) {
+      const board = new Uint8Array(g.N * g.N);
+      g.board = board;
+      g.toPlay = BLACK;
+      g.captures = [0, 0];
+      g.lastMove = -1;
+      g.passCount = 0;
+      g.positions = new Set([posKey(board)]);
+      g.history = [];
+      g.log = [];
+      g.phase = 'playing';
+      g.dead = new Set();
+      g.result = null;
+    }
+
+    // Undo in online mode: always rewind to the requester's turn — two
+    // plies when the opponent just moved (taking back the last exchange),
+    // one ply right after the requester's own move — and ask the peer to
+    // rewind the same amount so both sides stay in lockstep.
+    function undoOnline(g) {
+      const net = g.net;
+      if (g.history.length === 0) return;
+      if (!net || !net.connected) {
+        undoGame(g, g.toPlay, false);
+        return;
+      }
+      const wanted = g.toPlay === g.onlineColor ? 2 : 1;
+      const n = Math.min(wanted, g.history.length);
+      let popped = 0;
+      for (let i = 0; i < n; i++) {
+        if (popHistoryEntry(g)) popped++;
+      }
+      if (popped > 0) {
+        g.phase = 'playing';
+        g.result = null;
+        g.dead = new Set();
+      }
+      sendOnlineMsg(g, { t: 'undo', plies: n });
+    }
+
+    // Restart in online mode: reset the board locally and ask the peer to
+    // do the same. Seats (colors) and the room session persist.
+    function newGameOnline(g) {
+      resetGame(g);
+      sendOnlineMsg(g, { t: 'newGame' });
+    }
+
+    // Full-state snapshot for resync (board, captures, log, scoring state).
+    // Undo history cannot be reconstructed from a snapshot, so it is dropped.
+    function serializeState(g) {
+      return {
+        N: g.N,
+        board: Array.from(g.board),
+        toPlay: g.toPlay,
+        captures: [g.captures[0], g.captures[1]],
+        lastMove: g.lastMove,
+        passCount: g.passCount,
+        phase: g.phase,
+        result: g.result ? { ...g.result } : null,
+        log: g.log.map((e) => ({ ...e })),
+        dead: Array.from(g.dead),
+        positions: Array.from(g.positions),
+      };
+    }
+
+    function applyState(g, s) {
+      if (
+        !s ||
+        s.N !== g.N ||
+        !Array.isArray(s.board) ||
+        s.board.length !== g.N * g.N
+      ) {
+        return;
+      }
+      g.board = Uint8Array.from(s.board);
+      g.toPlay = s.toPlay === WHITE ? WHITE : BLACK;
+      g.captures = Array.isArray(s.captures)
+        ? [s.captures[0] | 0, s.captures[1] | 0]
+        : [0, 0];
+      g.lastMove = Number.isInteger(s.lastMove) ? s.lastMove : -1;
+      g.passCount = Number.isInteger(s.passCount) ? s.passCount : 0;
+      g.phase =
+        s.phase === 'scoring' ? 'scoring' : s.phase === 'over' ? 'over' : 'playing';
+      g.result =
+        s.result && typeof s.result === 'object' ? { ...s.result } : null;
+      g.log = Array.isArray(s.log) ? s.log.map((e) => ({ ...e })) : [];
+      g.dead = new Set(Array.isArray(s.dead) ? s.dead : []);
+      g.positions = new Set(
+        Array.isArray(s.positions) ? s.positions : [posKey(g.board)],
+      );
+      g.history = []; // not reconstructible from a snapshot; undo until a new game
+    }
+
+    // Ask the peer for a full-state snapshot, at most once every 5s so a
+    // disagreement cannot turn into a message storm.
+    function requestSync(g) {
+      const net = g.net;
+      if (!net || !net.channel) return;
+      const now = Date.now();
+      if (now - net.lastSyncReq < 5000) return;
+      net.lastSyncReq = now;
+      try {
+        net.channel.send({ t: 'syncReq' });
+      } catch {
+        // Peer gone.
+      }
+    }
+
+    // Handle one decoded bridge message. Game mutations validate against
+    // the local (identical) rules engine; anything that does not fit means
+    // the boards diverged and a resync is requested. `notify` re-syncs the
+    // React view.
+    function applyRemoteMessage(g, msg, notify) {
+      const net = g.net;
+      if (!net || !msg || typeof msg !== 'object') return;
+      const peerColor = g.onlineColor === null ? null : 3 - g.onlineColor;
+      switch (msg.t) {
+        case 'hello': {
+          net.peerLeft = false;
+          if (typeof msg.seat === 'number') net.peerSeat = msg.seat;
+          if (
+            net.myColor === null &&
+            net.mySeat !== null &&
+            net.peerSeat !== null
+          ) {
+            if (net.mySeat === net.peerSeat) {
+              // Tie: reroll locally, ask the peer to do the same, and
+              // announce the new seat so both sides end up comparing the
+              // same pair of numbers.
+              net.mySeat = onlineRandomSeat();
+              try {
+                net.channel.send({ t: 'reroll' });
+              } catch {
+                // Peer gone.
+              }
+              sendHello(g);
+            } else {
+              // Lower seat plays Black, and Black moves first.
+              net.myColor = net.mySeat < net.peerSeat ? BLACK : WHITE;
+              g.onlineColor = net.myColor;
+              net.connected = true;
+              net.status = 'connected';
+              resetGame(g); // seats decided: deal the first game
+            }
+          }
+          // Answer a hello we may have missed (simultaneous joins). Only
+          // the first hello per peer triggers an answer, so the exchange
+          // always terminates.
+          if (!net.helloExchanged) {
+            net.helloExchanged = true;
+            sendHello(g);
+          }
+          break;
+        }
+        case 'reroll': {
+          if (net.myColor === null) {
+            net.mySeat = onlineRandomSeat();
+            sendHello(g);
+          }
+          break;
+        }
+        case 'move': {
+          if (
+            g.phase !== 'playing' ||
+            peerColor === null ||
+            g.toPlay !== peerColor
+          ) {
+            requestSync(g);
+            break;
+          }
+          let ok = false;
+          if (msg.pass === true) {
+            ok = passMove(g, false);
+          } else {
+            const idx = msg.idx;
+            if (
+              Number.isInteger(idx) &&
+              idx >= 0 &&
+              idx < g.N * g.N &&
+              simulate(g, idx, peerColor) !== null
+            ) {
+              ok = play(g, idx, false);
+            }
+          }
+          if (!ok) requestSync(g);
+          break;
+        }
+        case 'resign': {
+          // The peer resigned: the loser is the sender, so the local board
+          // records a resignation by the peer's color.
+          if (
+            peerColor !== null &&
+            (g.phase === 'playing' || g.phase === 'scoring')
+          ) {
+            resignGame(g, peerColor, false);
+          }
+          break;
+        }
+        case 'score': {
+          // The confirming peer's dead-stone marks decide the result for
+          // both boards, keeping the two scores identical.
+          if (!Array.isArray(msg.dead)) break;
+          const marks = new Set(
+            msg.dead.filter(
+              (i) => Number.isInteger(i) && i >= 0 && i < g.N * g.N,
+            ),
+          );
+          if (g.phase === 'scoring') {
+            g.dead = marks;
+            confirmScore(g, false);
+          } else if (g.phase === 'over' && g.result !== null && !g.result.resign) {
+            // We confirmed first with our own marks: adopt the peer's
+            // result so both boards still agree on the final score.
+            g.dead = marks;
+            g.phase = 'scoring';
+            confirmScore(g, false);
+          }
+          break;
+        }
+        case 'resume': {
+          if (g.phase === 'scoring') resumePlay(g, false);
+          break;
+        }
+        case 'undo': {
+          const wanted = Math.floor(Number(msg.plies));
+          const n = Math.min(
+            Math.max(1, Number.isFinite(wanted) ? wanted : 1),
+            g.history.length,
+          );
+          let popped = 0;
+          for (let i = 0; i < n; i++) {
+            if (popHistoryEntry(g)) popped++;
+          }
+          if (popped > 0) {
+            g.phase = 'playing';
+            g.result = null;
+            g.dead = new Set();
+          }
+          break;
+        }
+        case 'newGame': {
+          resetGame(g);
+          break;
+        }
+        case 'syncReq': {
+          if (net.channel) {
+            try {
+              net.channel.send({ t: 'sync', state: serializeState(g) });
+            } catch {
+              // Peer gone.
+            }
+          }
+          break;
+        }
+        case 'sync': {
+          // Only the side that requested a snapshot applies it, and only
+          // shortly after asking — everyone else ignores stray snapshots.
+          if (Date.now() - net.lastSyncReq < 15000) {
+            applyState(g, msg.state);
+          }
+          break;
+        }
+        default:
+          break;
+      }
+      if (notify) notify();
+    }
+
+    // Join (or create) a room and wire the message plumbing. Failures land
+    // on net.status 'error' with a message on net.error.
+    async function connectOnline(g, roomId, password, notify) {
+      await disconnectOnline(g);
+      g.onlineColor = null;
+      const net = {
+        roomId,
+        status: 'joining',
+        mySeat: onlineRandomSeat(),
+        myColor: null,
+        peerSeat: null,
+        peerLeft: false,
+        connected: false,
+        helloExchanged: false,
+        lastSyncReq: 0,
+        error: null,
+        room: null,
+        bridge: null,
+        channel: null,
+        unsub: [],
+      };
+      g.net = net;
+      if (notify) notify();
+      try {
+        const bridge = await loadOnlineBridge();
+        if (g.net !== net) return; // superseded by a newer attempt
+        const room = await bridge.joinRoom({
+          appId: ONLINE_APP_ID,
+          roomId,
+          password: password || undefined,
+          maxUsers: 2,
+        });
+        if (g.net !== net) {
+          try {
+            await bridge.leaveRoom(room);
+          } catch {
+            // Best effort.
+          }
+          return;
+        }
+        net.room = room;
+        net.bridge = bridge;
+        net.channel = bridge.createChannel(room, ONLINE_NAMESPACE);
+        net.unsub.push(
+          net.channel.onReceive((msg) => {
+            if (g.net !== net) return;
+            applyRemoteMessage(g, msg, notify);
+          }),
+        );
+        net.unsub.push(
+          bridge.onPeerJoin(room, () => {
+            if (g.net !== net) return;
+            net.peerLeft = false;
+            net.helloExchanged = false;
+            if (!net.connected) net.status = 'waiting';
+            sendHello(g);
+            if (notify) notify();
+          }),
+        );
+        net.unsub.push(
+          bridge.onPeerLeave(room, () => {
+            if (g.net !== net) return;
+            net.peerLeft = true;
+            net.connected = false;
+            net.myColor = null;
+            net.peerSeat = null;
+            net.helloExchanged = false;
+            g.onlineColor = null;
+            net.status = 'waiting';
+            if (notify) notify();
+          }),
+        );
+        // Identity is not required for messaging; kick it off so the panel
+        // can show it later, but never block the session on it.
+        if (room.selfPromise) {
+          room.selfPromise.then(() => {
+            if (g.net === net && notify) notify();
+          });
+        }
+        net.status = 'waiting';
+        sendHello(g);
+        if (notify) notify();
+      } catch (err) {
+        if (g.net !== net) return;
+        net.status = 'error';
+        net.error = err instanceof Error ? err.message : String(err);
+        if (notify) notify();
+      }
+    }
+
+    // Tear the current session down (best effort, never throws).
+    async function disconnectOnline(g) {
+      const net = g.net;
+      g.net = null;
+      if (!net) return;
+      for (const un of net.unsub) {
+        try {
+          un();
+        } catch {
+          // Already gone.
+        }
+      }
+      net.unsub = [];
+      net.channel = null;
+      if (net.room) {
+        try {
+          if (net.bridge) await net.bridge.leaveRoom(net.room);
+          else if (typeof net.room.leave === 'function') await net.room.leave();
+        } catch {
+          // Best effort.
+        }
+      }
     }
 
     // Scoring phase: clicking a stone toggles its whole group dead/alive.
@@ -572,7 +1072,7 @@ window.__ModuleLoader__.load({
       };
     }
 
-    function confirmScore(g) {
+    function confirmScore(g, broadcast = true) {
       if (g.phase !== 'scoring') return null;
       const sc = scoreArea(g);
       const winner = sc.black > sc.white ? BLACK : WHITE;
@@ -584,14 +1084,18 @@ window.__ModuleLoader__.load({
         resign: false,
       };
       g.phase = 'over';
+      // The confirming peer's dead-stone marks decide the result, so they
+      // travel with the confirmation and both boards land on the same score.
+      if (broadcast) sendOnlineMsg(g, { t: 'score', dead: Array.from(g.dead) });
       return g.result;
     }
 
-    function resumePlay(g) {
+    function resumePlay(g, broadcast = true) {
       if (g.phase !== 'scoring') return false;
       g.phase = 'playing';
       g.passCount = 0;
       g.dead = new Set();
+      if (broadcast) sendOnlineMsg(g, { t: 'resume' });
       return true;
     }
 
@@ -1200,12 +1704,119 @@ window.__ModuleLoader__.load({
       borderRadius: 6,
       border: '1px solid var(--dsw-alias-border-l1)',
       background: 'var(--dsw-alias-bg-layer-2)',
-      color: 'var(--dsw-alias-fg-primary)',
+      color: 'var(--dsw-alias-label-primary)',
       cursor: 'pointer',
       font: 'inherit',
       touchAction: 'manipulation',
     };
     const btnOff = { ...btnBase, opacity: 0.45, cursor: 'default' };
+
+    // ------------------------------------------------------------------
+    // Futuristic robotic-terminal restyle of the Go panel. Rendered as a
+    // <style> element that exists only while the Go panel is mounted, and
+    // every rule is scoped under [data-go-terminal] (the panel root), so no
+    // other game or plugin is touched. The data-go-* attributes used as
+    // selectors are style-only markers; no game logic depends on them.
+    // ------------------------------------------------------------------
+    const GO_TERMINAL_CSS = `
+@import url('https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,200..800&family=Space+Mono:wght@400;700&display=swap');
+
+/* Board and stones are untouched: the SVG keeps the app's inherited font
+   stack, and stone/gradient fills are inline SVG attributes no rule
+   overrides here. */
+
+[data-go-terminal] {
+  /* fg-primary carries the label-primary value in both themes. */
+  --dsw-alias-fg-primary: var(--dsw-alias-label-primary);
+  --go-mono: 'Space Mono', ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', monospace;
+  --go-disp: 'Bricolage Grotesque', 'Inter', var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif);
+  --go-edge: var(--dsw-alias-border-l1);
+  font-family: var(--go-disp);
+  background:
+    repeating-linear-gradient(0deg, transparent 0 23px, color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, transparent) 23px 24px),
+    repeating-linear-gradient(90deg, transparent 0 23px, color-mix(in srgb, var(--dsw-alias-brand-primary) 6%, transparent) 23px 24px),
+    var(--dsw-alias-bg-base);
+  border: 1px solid var(--dsw-alias-border-l1);
+  box-sizing: border-box;
+}
+
+[data-go-terminal] svg {
+  font-family: var(--dsw-font-family, -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif);
+}
+
+/* Buttons: board size / opponent / strength / color options and
+   Undo / Pass / Resign / New game actions. Uppercase 11.5px bold Space
+   Mono with 8px cuts at top-left and bottom-right; the cut diagonals get
+   an edge stroke (straight edges keep their 1px border). */
+[data-go-terminal] [data-go-act],
+[data-go-terminal] [data-go-opt] {
+  font-family: var(--go-mono) !important;
+  font-size: 11.5px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.5px !important;
+  color: var(--dsw-alias-fg-primary) !important;
+  border-radius: 0 !important;
+  border: 1px solid var(--go-edge) !important;
+  clip-path: polygon(8px 0, 100% 0, 100% calc(100% - 8px), calc(100% - 8px) 100%, 0 100%, 0 8px);
+  background-origin: border-box !important;
+  background-repeat: no-repeat, no-repeat !important;
+  background-position: top left, bottom right !important;
+  background-size: 8px 8px, 8px 8px !important;
+  background-image:
+    linear-gradient(135deg, transparent calc(50% - 1px), var(--go-edge) calc(50% - 1px), var(--go-edge) calc(50% + 1px), transparent calc(50% + 1px)),
+    linear-gradient(135deg, transparent calc(50% - 1px), var(--go-edge) calc(50% - 1px), var(--go-edge) calc(50% + 1px), transparent calc(50% + 1px)) !important;
+}
+
+[data-go-terminal] [data-go-act] {
+  background-color: var(--dsw-alias-bg-layer-2) !important;
+}
+
+[data-go-terminal] [data-go-opt] {
+  background-color: transparent !important;
+}
+
+/* The selected option stays clearly highlighted in the brand color. */
+[data-go-terminal] [data-go-opt][data-go-sel] {
+  --go-edge: var(--dsw-alias-brand-primary);
+  border-color: var(--dsw-alias-brand-primary) !important;
+  background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 16%, var(--dsw-alias-bg-layer-2)) !important;
+}
+
+[data-go-terminal] [data-go-act]:hover:not(:disabled),
+[data-go-terminal] [data-go-opt]:hover:not([data-go-sel]) {
+  --go-edge: color-mix(in srgb, var(--dsw-alias-brand-primary) 55%, var(--dsw-alias-border-l1));
+  background-color: color-mix(in srgb, var(--dsw-alias-brand-primary) 8%, var(--dsw-alias-bg-layer-2)) !important;
+}
+
+/* Labels: 10.5px uppercase notched tags with a 3px brand-color left bar.
+   Only hooked labels (Board / Opponent / Strength / Play as / Moves) match;
+   the instruction sentence carries no hook and stays untagged. */
+[data-go-terminal] [data-go-tag] {
+  display: inline-flex !important;
+  align-items: center !important;
+  align-self: flex-start !important;
+  font-family: var(--go-mono) !important;
+  font-size: 10.5px !important;
+  font-weight: 700 !important;
+  text-transform: uppercase !important;
+  letter-spacing: 0.9px !important;
+  line-height: 1.5 !important;
+  color: var(--dsw-alias-label-secondary) !important;
+  padding: 3px 10px !important;
+  border-left: 3px solid var(--dsw-alias-brand-primary) !important;
+  border-radius: 0 !important;
+  background: color-mix(in srgb, var(--dsw-alias-bg-layer-2) 75%, transparent) !important;
+  clip-path: polygon(6px 0, 100% 0, 100% calc(100% - 6px), calc(100% - 6px) 100%, 0 100%, 0 6px);
+}
+
+/* Keyboard focus: inset 2px outline. */
+[data-go-terminal] button:focus-visible,
+[data-go-terminal] input:focus-visible {
+  outline: 2px solid var(--dsw-alias-brand-primary) !important;
+  outline-offset: -2px !important;
+}
+`;
 
     // ------------------------------------------------------------------
     // Device detection. Auto-switches between the desktop (row) layout and
@@ -1288,6 +1899,9 @@ window.__ModuleLoader__.load({
       const [resignArm, setResignArm] = useState(false);
       const [showSettings, setShowSettings] = useState(false);
       const [showLog, setShowLog] = useState(false);
+      const [roomInput, setRoomInput] = useState('');
+      const [passInput, setPassInput] = useState('');
+      const [netView, setNetView] = useState(IDLE_NET_VIEW);
       const [, setViewTick] = useState(0);
       const [settings, setSettings] = useState({
         N: 9,
@@ -1300,6 +1914,9 @@ window.__ModuleLoader__.load({
       const gameRef = useRef(null);
       if (gameRef.current === null) gameRef.current = createGame(settings.N);
       const g = gameRef.current;
+      // Mirror the UI mode onto the game object: the factory-level online
+      // guards (onlineReady and the broadcast hooks) read it without React.
+      g.mode = settings.mode;
       const svgRef = useRef(null);
       const contentRef = useRef(null);
       const logRef = useRef(null);
@@ -1319,10 +1936,27 @@ window.__ModuleLoader__.load({
       });
 
       const bump = () => setV((x) => x + 1);
+      // Bridge callbacks fire outside React; they refresh the rendered
+      // session view through this ref.
+      const netNotifyRef = useRef(null);
+      netNotifyRef.current = () => {
+        const gg = gameRef.current;
+        const net = gg ? gg.net : null;
+        setNetView({
+          status: net ? net.status : 'idle',
+          peerLeft: net ? net.peerLeft : false,
+          error: net ? net.error : null,
+        });
+      };
+      const onlineNotify = () => {
+        if (netNotifyRef.current) netNotifyRef.current();
+      };
       const engineColor = settings.color === BLACK ? WHITE : BLACK;
       const humanTurn =
         g.phase === 'playing' &&
-        (settings.mode === 'local' || g.toPlay === settings.color);
+        (settings.mode === 'online'
+          ? g.onlineColor !== null && g.toPlay === g.onlineColor
+          : settings.mode === 'local' || g.toPlay === settings.color);
 
       const newGameWith = (N) => {
         gameRef.current = createGame(N);
@@ -1333,11 +1967,29 @@ window.__ModuleLoader__.load({
         viewRef.current = { scale: 1, ox: 0, oy: 0 };
         bump();
       };
-      const doNewGame = () => newGameWith(settings.N);
+      const doNewGame = () => {
+        if (settings.mode === 'online') {
+          // Reset in place so the room session survives the restart; the
+          // peer is only asked to restart when actually connected.
+          newGameOnline(g);
+          setHover(-1);
+          setPreview(-1);
+          setThinking(false);
+          setResignArm(false);
+          viewRef.current = { scale: 1, ox: 0, oy: 0 };
+          bump();
+        } else {
+          newGameWith(settings.N);
+        }
+      };
 
       const doUndo = () => {
-        if (g.history.length === 0) return;
-        undoGame(g, settings.color, settings.mode === 'engine');
+        if (settings.mode === 'online' && onlineReady(g)) {
+          undoOnline(g);
+        } else {
+          if (g.history.length === 0) return;
+          undoGame(g, settings.color, settings.mode === 'engine');
+        }
         setHover(-1);
         setPreview(-1);
         setResignArm(false);
@@ -1347,6 +1999,12 @@ window.__ModuleLoader__.load({
       const doPass = () => {
         if (g.phase !== 'playing') return;
         if (settings.mode === 'engine' && g.toPlay !== settings.color) return;
+        if (
+          settings.mode === 'online' &&
+          (g.onlineColor === null || g.toPlay !== g.onlineColor)
+        ) {
+          return;
+        }
         passMove(g);
         bump();
       };
@@ -1361,10 +2019,35 @@ window.__ModuleLoader__.load({
         }
         clearTimeout(resignTimer.current);
         setResignArm(false);
-        const color =
-          settings.mode === 'engine' ? settings.color : g.toPlay;
+        let color;
+        if (settings.mode === 'online') {
+          // Only the side to move may resign, and it must be us.
+          if (g.onlineColor === null || g.toPlay !== g.onlineColor) return;
+          color = g.onlineColor;
+        } else {
+          color = settings.mode === 'engine' ? settings.color : g.toPlay;
+        }
         resignGame(g, color);
         bump();
+      };
+
+      const doConnectOnline = () => {
+        const roomId = roomInput.trim();
+        if (!roomId) return;
+        setResignArm(false);
+        void connectOnline(gameRef.current, roomId, passInput, onlineNotify);
+      };
+
+      const doDisconnectOnline = () => {
+        void disconnectOnline(gameRef.current).then(() => {
+          gameRef.current.onlineColor = null;
+          setHover(-1);
+          setPreview(-1);
+          setThinking(false);
+          setResignArm(false);
+          setNetView(IDLE_NET_VIEW);
+          bump();
+        });
       };
 
       const confirmScoring = () => {
@@ -1761,6 +2444,15 @@ window.__ModuleLoader__.load({
 
       useEffect(() => () => clearTimeout(resignTimer.current), []);
 
+      // Tear down any live online session when the panel unmounts.
+      useEffect(
+        () => () => {
+          const gg = gameRef.current;
+          if (gg && gg.net) void disconnectOnline(gg);
+        },
+        [],
+      );
+
       // A pending tap-preview never survives a turn or phase change.
       useEffect(() => {
         if (g.phase !== 'playing' || !humanTurn) setPreview(-1);
@@ -1809,6 +2501,17 @@ window.__ModuleLoader__.load({
           return `${tk('scoring')} — ${tk('scoringHint')}`;
         }
         if (thinking) return tk('thinking');
+        if (settings.mode === 'online') {
+          if (g.onlineColor === null) {
+            if (netView.status === 'joining') return tk('onlineConnecting');
+            if (netView.peerLeft) return tk('onlinePeerLeft');
+            if (netView.error) return tk('onlineError');
+            return tk('onlineWaiting');
+          }
+          return g.toPlay === g.onlineColor
+            ? tk('yourTurn')
+            : tk('onlineWaiting');
+        }
         if (settings.mode === 'engine') {
           return g.toPlay === settings.color ? tk('yourTurn') : tk('engineTurn');
         }
@@ -2140,6 +2843,7 @@ window.__ModuleLoader__.load({
         }, [
           h('span', {
             key: 'l',
+            'data-go-tag': '',
             style: {
               fontSize: big ? 12 : 11,
               color: 'var(--dsw-alias-label-secondary)',
@@ -2150,6 +2854,8 @@ window.__ModuleLoader__.load({
               h('button', {
                 key: opt,
                 type: 'button',
+                'data-go-opt': '',
+                'data-go-sel': value === opt ? '' : undefined,
                 onClick: () => onPick(opt),
                 style: {
                   flex: 1,
@@ -2166,7 +2872,7 @@ window.__ModuleLoader__.load({
                       : 'transparent',
                   color:
                     value === opt
-                      ? 'var(--dsw-alias-fg-primary)'
+                      ? 'var(--dsw-alias-label-primary)'
                       : 'var(--dsw-alias-label-secondary)',
                   fontWeight: value === opt ? 600 : 400,
                 },
@@ -2177,11 +2883,31 @@ window.__ModuleLoader__.load({
 
       const changeSize = (n) => {
         if (n === settings.N) return;
+        // A board-size change invalidates any live session (the peer's
+        // board would no longer match), so drop it first.
+        const gg = gameRef.current;
+        if (gg.net) {
+          void disconnectOnline(gg);
+          gg.onlineColor = null;
+          setNetView(IDLE_NET_VIEW);
+        }
         setSettings((s) => ({ ...s, N: n }));
         newGameWith(n);
       };
       const changeMode = (m) => {
         if (m === settings.mode) return;
+        const gg = gameRef.current;
+        if (settings.mode === 'online') {
+          // Leaving online: tear the session down and hand the board back
+          // to the local modes.
+          if (gg.net) void disconnectOnline(gg);
+          gg.onlineColor = null;
+          setNetView(IDLE_NET_VIEW);
+        }
+        if (m === 'online') {
+          setNetView(IDLE_NET_VIEW);
+          if (dev.stacked) setShowSettings(true);
+        }
         setSettings((s) => ({ ...s, mode: m }));
       };
       const changeStrength = (st) => {
@@ -2196,6 +2922,136 @@ window.__ModuleLoader__.load({
       };
 
       // ----- controls shared between the desktop and stacked layouts -----
+      // ----- online (remote) session controls -----
+      // Online controls follow the panel's label-above-control pattern (the
+      // same as the Board/Opponent segments): one full-width field per value
+      // stacked vertically, so narrow side panels never truncate the input.
+      const onlineFieldLabel = (key, text) =>
+        h(
+          'span',
+          {
+            key,
+            style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary)' },
+          },
+          text,
+        );
+      const onlineInputStyle = {
+        width: '100%',
+        boxSizing: 'border-box',
+        padding: '7px 8px',
+        borderRadius: 6,
+        border: '1px solid var(--dsw-alias-border-l1)',
+        background: 'var(--dsw-alias-bg-layer-2)',
+        color: 'var(--dsw-alias-label-primary)',
+        fontSize: 12.5,
+        font: 'inherit',
+      };
+      const onlineActive =
+        !!g.net &&
+        (g.net.status === 'joining' ||
+          g.net.status === 'waiting' ||
+          g.net.status === 'connected');
+      const connDisabled = !onlineActive && !roomInput.trim();
+      let onlineStatusText = null;
+      if (netView.status === 'error') {
+        onlineStatusText = netView.error || tk('onlineError');
+      } else if (netView.peerLeft) {
+        onlineStatusText = tk('onlinePeerLeft');
+      } else if (netView.status === 'joining') {
+        onlineStatusText = tk('onlineConnecting');
+      } else if (netView.status === 'connected') {
+        onlineStatusText =
+          g.onlineColor === BLACK ? tk('onlinePlayAsBlack') : tk('onlinePlayAsWhite');
+      } else if (netView.status === 'waiting') {
+        onlineStatusText = tk('onlineWaiting');
+      }
+      const onlineRow = h(
+        'div',
+        {
+          key: 'onlineRow',
+          style: { display: 'flex', flexDirection: 'column', gap: 10 },
+        },
+        [
+          h(
+            'div',
+            {
+              key: 'roomField',
+              style: { display: 'flex', flexDirection: 'column', gap: 4 },
+            },
+            [
+              onlineFieldLabel('rl', tk('onlineRoom')),
+              h('input', {
+                key: 'room',
+                type: 'text',
+                value: roomInput,
+                onChange: (e) => setRoomInput(e.target.value),
+                placeholder: 'my-game',
+                'aria-label': tk('onlineRoom'),
+                disabled: onlineActive,
+                style: {
+                  ...onlineInputStyle,
+                  opacity: onlineActive ? 0.55 : 1,
+                },
+              }),
+            ],
+          ),
+          h(
+            'div',
+            {
+              key: 'passField',
+              style: { display: 'flex', flexDirection: 'column', gap: 4 },
+            },
+            [
+              onlineFieldLabel('pl', tk('onlinePassword')),
+              h('input', {
+                key: 'pass',
+                type: 'password',
+                value: passInput,
+                onChange: (e) => setPassInput(e.target.value),
+                'aria-label': tk('onlinePassword'),
+                disabled: onlineActive,
+                style: {
+                  ...onlineInputStyle,
+                  opacity: onlineActive ? 0.55 : 1,
+                },
+              }),
+            ],
+          ),
+          h(
+            'button',
+            {
+              key: 'conn',
+              type: 'button',
+              onClick: onlineActive ? doDisconnectOnline : doConnectOnline,
+              disabled: connDisabled,
+              style: {
+                ...btnBase,
+                padding: dev.touchUI ? '9px 0' : '7px 0',
+                opacity: connDisabled ? 0.45 : 1,
+                cursor: connDisabled ? 'default' : 'pointer',
+              },
+            },
+            onlineActive ? tk('onlineDisconnect') : tk('onlineConnect'),
+          ),
+          onlineStatusText
+            ? h(
+                'span',
+                {
+                  key: 'status',
+                  style: {
+                    fontSize: 11.5,
+                    color:
+                      netView.status === 'error'
+                        ? 'var(--dsw-alias-state-warn-primary)'
+                        : 'var(--dsw-alias-label-secondary)',
+                  },
+                },
+                onlineStatusText,
+              )
+            : null,
+        ],
+      );
+
       const settingsRows = [
         segRow(
           tk('board'),
@@ -2207,12 +3063,14 @@ window.__ModuleLoader__.load({
         ),
         segRow(
           tk('opponent'),
-          ['local', 'engine'],
+          ['local', 'engine', 'online'],
           settings.mode,
           changeMode,
-          (val) => (val === 'local' ? tk('local') : tk('engine')),
+          (val) =>
+            val === 'local' ? tk('local') : val === 'engine' ? tk('engine') : tk('online'),
           dev.touchUI,
         ),
+        settings.mode === 'online' ? onlineRow : null,
         settings.mode === 'engine'
           ? segRow(
               tk('strength'),
@@ -2223,20 +3081,25 @@ window.__ModuleLoader__.load({
               dev.touchUI,
             )
           : null,
-        segRow(
-          tk('playAs'),
-          ['black', 'white'],
-          settings.color === BLACK ? 'black' : 'white',
-          changeColor,
-          (val) => tk(val),
-          dev.touchUI,
-        ),
+        // Online seats come from the lottery, so the local color choice
+        // does not apply there.
+        settings.mode === 'online'
+          ? null
+          : segRow(
+              tk('playAs'),
+              ['black', 'white'],
+              settings.color === BLACK ? 'black' : 'white',
+              changeColor,
+              (val) => tk(val),
+              dev.touchUI,
+            ),
       ].filter(Boolean);
 
       const actionBtn = (key, label, onClick, disabled) =>
         h('button', {
           key,
           type: 'button',
+          'data-go-act': key,
           onClick,
           disabled,
           style: disabled
@@ -2297,7 +3160,7 @@ window.__ModuleLoader__.load({
             borderRadius: 8,
             border: '1px solid var(--dsw-alias-border-l1)',
             background: 'var(--dsw-alias-bg-layer-2)',
-            color: 'var(--dsw-alias-fg-primary)',
+            color: 'var(--dsw-alias-label-primary)',
             fontSize: 16,
             lineHeight: '32px',
             padding: 0,
@@ -2353,7 +3216,7 @@ window.__ModuleLoader__.load({
             alignItems: 'center',
             gap: 6,
             padding: '2px 0',
-            color: 'var(--dsw-alias-fg-primary)',
+            color: 'var(--dsw-alias-label-primary)',
           },
         }, [
           h('span', {
@@ -2397,17 +3260,25 @@ window.__ModuleLoader__.load({
         logRows,
       );
 
-      return h('div', {
-        ref: dev.rootRef,
-        style: {
-          display: 'flex',
-          flexDirection: 'column',
-          height: '100%',
-          background: 'var(--dsw-alias-bg-layer-1)',
-          borderRadius: 8,
-          overflow: 'hidden',
-        },
-      }, [
+      return h(React.Fragment, null, [
+        h('style', {
+          key: 'terminalCss',
+          'data-plugin': '@local/go',
+          'data-plugin-css': 'go-terminal.css',
+        }, GO_TERMINAL_CSS),
+        h('div', {
+          key: 'panelRoot',
+          ref: dev.rootRef,
+          'data-go-terminal': '',
+          style: {
+            display: 'flex',
+            flexDirection: 'column',
+            height: '100%',
+            background: 'var(--dsw-alias-bg-layer-1)',
+            borderRadius: 8,
+            overflow: 'hidden',
+          },
+        }, [
         h('div', {
           key: 'header',
           style: {
@@ -2424,7 +3295,7 @@ window.__ModuleLoader__.load({
             style: {
               fontSize: stacked ? 14 : 15,
               fontWeight: 700,
-              color: 'var(--dsw-alias-fg-primary)',
+              color: 'var(--dsw-alias-label-primary)',
             },
           }, tk('panel.label')),
           stacked
@@ -2477,7 +3348,7 @@ window.__ModuleLoader__.load({
                 padding: '7px 12px',
                 borderBottom: '1px solid var(--dsw-alias-border-l1)',
                 fontSize: 12.5,
-                color: 'var(--dsw-alias-fg-primary)',
+                color: 'var(--dsw-alias-label-primary)',
               },
             }, [
               h('span', {
@@ -2574,13 +3445,14 @@ window.__ModuleLoader__.load({
                         style: {
                           fontSize: 17,
                           fontWeight: 700,
-                          color: 'var(--dsw-alias-fg-primary)',
+                          color: 'var(--dsw-alias-label-primary)',
                           marginBottom: 12,
                         },
                       }, statusText()),
                       h('button', {
                         key: 'btn',
                         type: 'button',
+                        'data-go-act': 'new',
                         onClick: doNewGame,
                         style: { ...btnBase, padding: '7px 18px' },
                       }, tk('newGame')),
@@ -2715,6 +3587,7 @@ window.__ModuleLoader__.load({
                 }, actionBtns),
                 h('div', {
                   key: 'logHead',
+                  'data-go-tag': '',
                   style: {
                     padding: '8px 12px 4px',
                     fontSize: 11.5,
@@ -2726,6 +3599,7 @@ window.__ModuleLoader__.load({
                 }, tk('moves')),
                 logEl,
               ]),
+        ]),
         ]),
       ]);
     }
