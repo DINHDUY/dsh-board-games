@@ -1,0 +1,3 @@
+- insert:
+    - id: p2p-relay
+      name: '@local/dsh-plugin-p2p-relay'
