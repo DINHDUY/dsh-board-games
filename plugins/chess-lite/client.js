@@ -1510,7 +1510,14 @@ class StockfishLiteEngine {
 
     const ONLINE_APP_ID = 'dsh-chess-lite';
     const ONLINE_NAMESPACE = 'chess'; // <= 12 bytes per the bridge contract
-    const BRIDGE_URL = '/plugins/@local/dsh-plugin-p2p-relay/public/p2p-bridge.js';
+    // Resolved relative to the document so the bridge is found both at the
+    // domain root (Harness web UI) and on subpath hosts (GitHub Pages sites
+    // like https://user.github.io/<repo>/), where a leading-slash absolute
+    // path would escape the site and 404.
+    const BRIDGE_URL = new URL(
+      'plugins/@local/dsh-plugin-p2p-relay/public/p2p-bridge.js',
+      document.baseURI,
+    ).href;
     const IDLE_NET_VIEW = { status: 'idle', color: null, peerLeft: false, error: null };
 
     // Resolve the bridge: prefer the global the relay plugin exposes, fall
