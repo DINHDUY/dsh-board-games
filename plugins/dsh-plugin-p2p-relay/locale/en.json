@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "P2P Relay",
+    "description": "Zero-server, client-to-client WebRTC message exchange powered by Trystero over public Nostr relays. Adds a left-nav P2P Relay panel to create/join test rooms, watch peers, send test payloads, and copy a shareable room config, plus a host p2p service and a window.dshP2P browser bridge for other plugins."
+  }
+}
